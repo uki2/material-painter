@@ -37,6 +37,7 @@ offscreen with egui_kittest into `target/bake_test/ui/`.
 | `src/spacemouse.rs`, `src/app/space_nav.rs` | 3D mice over USB HID (`hidapi`, pure-Rust backends): a reader thread blocks on reports and wakes the UI; `space_nav` moves the 3D camera each frame while the cap is deflected and rescans when the window regains focus |
 | `src/spp_import.rs`, `src/app/spp_open.rs`, `src/app/spp_replay.rs` | Opening Substance 3D Painter projects: reading (worker thread, `src/spp` from SubCraft), rebuilding each set's stack, and replaying Painter's recorded strokes and polygon fills (`Engine::begin_replay`: stamps drawn only over the triangles they reach, no undo snapshots). Painted masks are RG: `r * smart mask + g`; imports paint over the smart mask (`Engine::set_mask_over`) |
 | `src/polyfill.rs` | Polygon fill selection: triangles, quads, face loops, flat areas, parts, objects, UV islands, texture sets; lasso test |
+| `src/denoise.rs` | Open Image Denoise for the path-traced preview, loaded at run time from the `oidn` folder beside the program (not in git; OIDN 2.x libraries), on a worker thread |
 | `src/bake.rs` | Mesh-map baking: CPU scene prep on a worker thread, then GPU passes pumped a few tiles per frame |
 | `src/bake_cache.rs` | On-disk cache of baked maps, keyed by mesh, settings and the bake code itself |
 | `src/viewport.rs`, `src/post.rs`, `src/raytrace.rs` | 3D and 2D view rendering, post-processing, path-traced preview |
@@ -54,6 +55,7 @@ offscreen with egui_kittest into `target/bake_test/ui/`.
 <sha-256 hex>", private key in the `UPDATE_SIGNING_KEY` secret) and uploads `<package>.sig`; `SIGNING_KEY` in `update.rs` is the public half. Changing the key means older versions refuse the new releases, so keep it. `main` calls `update::finish` after the window closes: it runs the new setup (`/WAITPID`, `/RELAUNCH`, see the `[Code]` in `installer/material-painter.iss`) or renames the new files in (old ones to `.old-version`, deleted at next start) |
 | `src/library.rs`, `src/app/library_ui.rs` | Asset library: Poly Haven / ambientCG catalogs and downloads, the community library (`alla2001/material-painter-community`), sharing graphs; network work on worker threads |
 | `src/export.rs` | Texture export templates (engine presets) and file writing |
+| `src/glb.rs` | GLB export: the mesh and `export::pbr_images` in one binary glTF, a material per texture set |
 | `src/undo.rs` | Undo/redo of every document edit |
 | `src/mcp.rs`, `src/app/mcp_tools.rs` | Optional MCP server so AI agents can drive the app (off by default) |
 | `src/theme.rs`, `src/icons.rs` | UI theme (sharp corners, grey palette, blue accent) and Phosphor icon glyphs |

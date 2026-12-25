@@ -52,13 +52,16 @@ pub(super) struct LivePreview {
     /// The settings of the last full bake: while they match, the full bake is
     /// what's shown and there is nothing to preview.
     pub baked: Option<String>,
+    /// The views show the baked model while the bake window is open; closing it goes back
+    /// to the material, which can be painted.
+    pub showing_model: bool,
     /// Preview bakes and scene preparations started (for tests: one per change).
     starts: u32,
 }
 
 impl Default for LivePreview {
     fn default() -> Self {
-        Self { on: true, scene: None, preparing: None, run: None, shown: None, failed: None, saved: None, baked: None, starts: 0 }
+        Self { on: true, scene: None, preparing: None, run: None, shown: None, failed: None, saved: None, baked: None, showing_model: false, starts: 0 }
     }
 }
 
@@ -319,7 +322,25 @@ impl PainterApp {
                 }
                 ui.label(egui::RichText::new(text).small().color(color));
             });
+            ui.horizontal(|ui| {
+                ui.label("Show on the model");
+                egui::ComboBox::from_id_salt("bake view").selected_text(self.mode_name(self.view.mode)).width(170.0).height(400.0).show_ui(ui, |ui| {
+                    for m in self.view_modes() {
+                        let name = self.mode_name(m);
+                        ui.selectable_value(&mut self.view.mode, m, name);
+                    }
+                });
+                ui.label(egui::RichText::new("Up / Down: next map").small().color(theme::TEXT_DIM));
+            });
         });
+    }
+
+    /// A bake finished: with the bake window open, shows what it did to the model instead of
+    /// the material covering it. A map picked to look at stays.
+    pub(super) fn show_baked_model(&mut self) {
+        if self.show_bake && self.view.mode == ViewMode::Material {
+            self.view.mode = ViewMode::BakedModel;
+        }
     }
 
     // ------------------------------------------------------------------ custom maps

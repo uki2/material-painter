@@ -71,6 +71,7 @@ fn code_fingerprint() -> u64 {
             include_str!("mesh.rs"),
             include_str!("import.rs"),
             include_str!("shaders/bake.wgsl"),
+            include_str!("shaders/bake_edges.wgsl"),
             include_str!("shaders/bake_uv.wgsl"),
         ] {
             h.str(src);

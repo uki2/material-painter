@@ -76,6 +76,27 @@ fn panes(ws: Workspace) -> &'static [Pane] {
     }
 }
 
+const SIDE_PANES: [Pane; 5] = [Pane::Layers, Pane::MeshMaps, Pane::TextureSet, Pane::Preview, Pane::Properties];
+
+/// Shows a container holding side panels only while something in it shows, so
+/// hidden panels give up their room. Returns whether `id` holds a side panel.
+fn show_side_containers(tiles: &mut Tiles<Pane>, id: TileId) -> bool {
+    let children: Vec<TileId> = match tiles.get(id) {
+        Some(Tile::Pane(p)) => return SIDE_PANES.contains(p),
+        Some(Tile::Container(c)) => c.children().copied().collect(),
+        None => return false,
+    };
+    let mut side = false;
+    for &child in &children {
+        side |= show_side_containers(tiles, child);
+    }
+    if side {
+        let shown = children.iter().any(|&c| tiles.is_visible(c));
+        tiles.set_visible(id, shown);
+    }
+    side
+}
+
 fn share(tiles: &mut Tiles<Pane>, container: TileId, child: TileId, share: f32) {
     if let Some(Tile::Container(Container::Linear(l))) = tiles.get_mut(container) {
         l.shares.set_share(child, share);
@@ -305,6 +326,18 @@ impl PainterApp {
                 if let Some(id) = tree.tiles.find_pane(&pane) {
                     tree.set_visible(id, show);
                 }
+            }
+        }
+        if ws == Workspace::Paint {
+            // N hides the side panels, with their tab groups.
+            let show = !self.sidebar_hidden();
+            for pane in SIDE_PANES {
+                if let Some(id) = tree.tiles.find_pane(&pane) {
+                    tree.set_visible(id, show);
+                }
+            }
+            if let Some(root) = tree.root() {
+                show_side_containers(&mut tree.tiles, root);
             }
         }
         let mut behavior = DockBehavior { app: self, edited: false };

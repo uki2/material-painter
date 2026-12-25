@@ -24,6 +24,8 @@ lipo -create -output "$app/Contents/MacOS/MaterialPainter" \
     target/aarch64-apple-darwin/release/material_painter \
     target/x86_64-apple-darwin/release/material_painter
 cp -R assets "$app/Contents/Resources/assets"
+# Open Image Denoise (not in git); without it the preview is not denoised.
+if [ -d oidn ]; then cp -R oidn "$app/Contents/Resources/oidn"; fi
 cp LICENSE THIRD_PARTY_NOTICES.html README.md "$app/Contents/Resources/"
 
 # Icon: every size macOS asks for, from the 512 px app icon.
