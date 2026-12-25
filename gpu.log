@@ -1,0 +1,18 @@
+[1m[92m    Updating[0m crates.io index
+[1m[92m   Compiling[0m material_painter v0.1.8 (/home/runner/work/material-painter/material-painter)
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 3m 04s
+[1m[92m     Running[0m unittests src/main.rs (target/release/build/material_painter/06c051cf51b278d7/out/material_painter-06c051cf51b278d7)
+
+running 2 tests
+test preview_test::cage_paint_and_auto_fix ...   cage: 24.7% missed before the fix
+  cage: 0.0% missed after Auto-fix, multipliers Some((1.0, 4.3124995))
+  cage brush: most raised multiplier 8.00
+  cage brush: most raised multiplier after Shift+drag 1.04
+ok
+test preview_test::part_separation_keeps_neighbours_off_each_other ...   parts_arm_on_cup (high poly): 24 tris, 2 parts, 24 feature edges, 1.78s GPU, 0.000% missed
+  parts_arm_on_cup (high poly): 24 tris, 2 parts, 24 feature edges, 1.85s GPU, 0.000% missed
+  texels printed by the neighbour: 10565 without separation, 0 with it
+ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 189 filtered out; finished in 352.64s
+
