@@ -518,10 +518,12 @@ impl PainterApp {
             "match_by_name": bs.match_by_name,
             "cage": bs.cage.as_ref().map(|p| p.display().to_string()),
             "average_normals": bs.average_normals,
+            "round_edges": bs.round_edges, "round_parts": bs.round_parts,
             "ignore_backfaces": bs.ignore_backfaces,
             "fill_misses": bs.fill_misses,
             // Rounded: three decimals are finer than a brush stroke.
             "cage_paint": bs.cage_paint.as_ref().map(|p| p.scales().iter().map(|s| (s * 1000.0).round() / 1000.0).collect::<Vec<_>>()),
+            "skew": crate::skew::to_json(&bs.skew, |data| w.blob(data)),
             "maps": bs.maps,
             "custom": bs.custom.iter().map(custom_map_json).collect::<Vec<_>>(),
         });
@@ -659,11 +661,15 @@ impl PainterApp {
         bs.match_by_name = b(bv, "match_by_name", bs.match_by_name);
         bs.cage = s(bv, "cage").map(PathBuf::from).filter(|p| p.is_file());
         bs.average_normals = b(bv, "average_normals", bs.average_normals);
+        // Projects from before rounded edges keep the look they were painted on.
+        bs.round_edges = f(bv, "round_edges", 0.0);
+        bs.round_parts = b(bv, "round_parts", true);
         bs.ignore_backfaces = b(bv, "ignore_backfaces", bs.ignore_backfaces);
         bs.fill_misses = b(bv, "fill_misses", bs.fill_misses);
         bs.cage_paint = bv["cage_paint"].as_array().map(|a| {
             std::sync::Arc::new(crate::bake::CagePaint::new(a.iter().map(|x| x.as_f64().unwrap_or(1.0) as f32).collect()))
         });
+        bs.skew = crate::skew::from_json(&bv["skew"], crate::skew::mesh_key(&mesh), |v| r.blob(v))?;
         // Projects from before map selection baked everything.
         bs.maps = bv["maps"].as_u64().map_or(crate::bake::ALL_MAPS, |m| m as u32);
         bs.custom = bv["custom"]
@@ -921,5 +927,31 @@ mod tests {
         // And the new format round-trips.
         let back = generator_from(&generator_json(&g)).unwrap();
         assert_eq!(back, g);
+    }
+
+    #[test]
+    #[ignore]
+    fn bake_rounding_survives_a_save() {
+        use eframe::{egui_wgpu, wgpu};
+        let mut setup = egui_wgpu::WgpuSetupCreateNew::without_display_handle();
+        setup.device_descriptor = std::sync::Arc::new(|adapter| wgpu::DeviceDescriptor {
+            label: Some("ui test device"),
+            required_limits: adapter.limits(),
+            ..Default::default()
+        });
+        let mut harness = egui_kittest::Harness::builder()
+            .with_accessibility_check(false)
+            .wgpu_setup(egui_wgpu::WgpuSetup::CreateNew(setup))
+            .build_eframe(|cc| PainterApp::new(cc).expect("app starts"));
+        harness.run_steps(2);
+        let ctx = harness.ctx.clone();
+        let app = harness.state_mut();
+        let path = std::env::temp_dir().join("material_painter_rounding_test.mpp");
+        (app.bake_settings.round_edges, app.bake_settings.round_parts) = (1.25, false);
+        app.save_project(&path).unwrap();
+        (app.bake_settings.round_edges, app.bake_settings.round_parts) = (0.0, true);
+        app.open_project(&path, &ctx).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!((app.bake_settings.round_edges, app.bake_settings.round_parts), (1.25, false));
     }
 }
