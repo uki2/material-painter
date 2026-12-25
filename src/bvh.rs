@@ -30,6 +30,13 @@ pub struct Hit {
     pub bary: Vec3,
 }
 
+/// The triangle [`Bvh::nearest`] chose.
+pub struct Near {
+    /// Index of the triangle in the source mesh.
+    pub tri: u32,
+    pub dist: f32,
+}
+
 const BINS: usize = 12;
 const MAX_LEAF: u32 = 4;
 
@@ -251,6 +258,42 @@ impl Bvh {
             }
         }
         best.map(|(t, slot, u, v)| Hit { pos: o + d * t, tri: self.order[slot], bary: Vec3::new(1.0 - u - v, u, v) })
+    }
+
+    /// The triangle within `max` of `p` with the least `cost`, given each
+    /// one's index and distance; `None` skips it. A cost must not be less
+    /// than the distance, which is what lets far subtrees be skipped.
+    pub fn nearest(&self, p: Vec3, max: f32, cost: impl Fn(u32, f32) -> Option<f32>) -> Option<Near> {
+        let away = |n: &Node| (n.min - p).max(p - n.max).max(Vec3::ZERO).length();
+        let mut best: Option<Near> = None;
+        let mut least = f32::MAX;
+        let mut stack = vec![0u32];
+        while let Some(ni) = stack.pop() {
+            let node = &self.nodes[ni as usize];
+            let d = away(node);
+            if d > max || d >= least {
+                continue;
+            }
+            if node.count > 0 {
+                let first = node.first as usize;
+                for (k, t) in self.tris[first..first + node.count as usize].iter().enumerate() {
+                    let dist = crate::select::closest_on_triangle(p, t[0], t[1], t[2]).distance(p);
+                    let tri = self.order[first + k];
+                    if dist <= max && dist < least {
+                        if let Some(c) = cost(tri, dist).filter(|&c| c < least) {
+                            least = c;
+                            best = Some(Near { tri, dist });
+                        }
+                    }
+                }
+            } else {
+                // The nearer child last, so it is searched first.
+                let (a, b) = (node.first, node.first + 1);
+                let swap = away(&self.nodes[a as usize]) < away(&self.nodes[b as usize]);
+                stack.extend(if swap { [b, a] } else { [a, b] });
+            }
+        }
+        best
     }
 
     /// Every triangle the segment `o + d·t` (0 < t < `tmax`) crosses, as

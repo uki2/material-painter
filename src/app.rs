@@ -16,7 +16,7 @@ use crate::icons;
 use crate::mesh::{Mesh, Primitive};
 use crate::polyfill::{FillMode, SelectOpts, Topology};
 use crate::post::Tonemap;
-use crate::presets::{self, PreviewLayer};
+use crate::presets;
 use crate::raytrace::{RayTracer, RtSettings};
 use crate::theme;
 use crate::undo::{StrokeTarget, UndoStack};
@@ -36,6 +36,7 @@ mod shader_ui;
 mod library_ui;
 mod path_tool;
 mod clone_tool;
+mod controls;
 mod stencil;
 mod bake_live;
 mod spp_open;
@@ -63,7 +64,7 @@ struct PrefsUi {
     page: prefs::Page,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Tool {
     Paint,
     Eraser,
@@ -137,7 +138,7 @@ struct BoxDrag {
     erase: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Layout {
     Split,
     View3d,
@@ -438,6 +439,8 @@ pub struct PainterApp {
     /// The texture set being edited (see `texture_sets`).
     engine: Engine,
     sets: texture_sets::TextureSets,
+    /// Controls preset state: radial controls, menus, what's under the pointer.
+    nav: controls::NavState,
     views: ViewRenderer,
     raytracer: RayTracer,
     rt: RtSettings,
@@ -595,6 +598,19 @@ fn labeled<R>(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui) ->
         add(ui)
     })
     .inner
+}
+
+/// The texture set size dropdown; the size picked, if it differs from `res`.
+fn size_combo(ui: &mut egui::Ui, id: &str, res: u32) -> Option<u32> {
+    let mut picked = None;
+    egui::ComboBox::from_id_salt(id).selected_text(format!("{res} x {res}")).show_ui(ui, |ui| {
+        for r in RESOLUTIONS {
+            if ui.selectable_label(r == res, format!("{r} x {r}")).clicked() && r != res {
+                picked = Some(r);
+            }
+        }
+    });
+    picked
 }
 
 /// Normal, uv and uv units per world unit at a point of a triangle.
@@ -1171,6 +1187,17 @@ impl PainterApp {
         self.shelf.kind = None;
     }
 
+    /// Shows or hides the Material Designer and Shader Maker tabs (offscreen UI tests).
+    #[cfg(test)]
+    pub(crate) fn test_set_tabs(&mut self, designer: bool, shader: bool) {
+        (self.prefs.designer_tab, self.prefs.shader_tab) = (designer, shader);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_workspace(&self) -> Workspace {
+        self.workspace
+    }
+
     /// Closes the welcome window (offscreen UI tests).
     #[cfg(test)]
     pub(crate) fn test_close_welcome(&mut self) {
@@ -1258,6 +1285,56 @@ impl PainterApp {
         self.selected = idx;
         self.target = StrokeTarget::Mask;
         self.docks.show_pane(Workspace::Paint, dock::Pane::Layers);
+    }
+
+    /// Bakes with the bake window open; true once it is done (offscreen UI tests).
+    #[cfg(test)]
+    pub(crate) fn test_bake_in_window(&mut self, ctx: &egui::Context) -> bool {
+        if !self.show_bake {
+            self.show_bake = true;
+            self.start_bake(ctx);
+        }
+        self.bake_job.is_none()
+    }
+
+    /// Changes the texture set's size, as the size dropdowns do (offscreen UI tests).
+    #[cfg(test)]
+    pub(crate) fn test_pick_size(&mut self, res: u32) {
+        self.pending.push(Action::SetResolution(res));
+    }
+
+    /// The texture set's size, and its mesh maps' width and report resolution (offscreen UI
+    /// tests).
+    #[cfg(test)]
+    pub(crate) fn test_bake_size(&self) -> (u32, Option<(u32, u32)>) {
+        (self.engine.res, self.engine.current_maps().map(|(m, r)| (m.maps[0].width, r.resolution)))
+    }
+
+    /// Changes a bake setting, so the live preview has something to show (offscreen UI tests).
+    #[cfg(test)]
+    pub(crate) fn test_nudge_bake_setting(&mut self) {
+        self.bake_settings.ao_distance *= 1.2;
+    }
+
+    /// Forgets the mesh maps, as on a set never baked (offscreen UI tests).
+    #[cfg(test)]
+    pub(crate) fn test_forget_bake(&mut self) {
+        self.end_preview(false);
+        self.bake_preview.baked = None;
+        self.engine.clear_maps();
+    }
+
+    /// Starts the first bake of a set (offscreen UI tests).
+    #[cfg(test)]
+    pub(crate) fn test_start_first_bake(&mut self, ctx: &egui::Context) {
+        self.test_forget_bake();
+        self.start_bake(ctx);
+    }
+
+    /// What the views show (offscreen UI tests).
+    #[cfg(test)]
+    pub(crate) fn test_view_mode(&self) -> ViewMode {
+        self.view.mode
     }
 
     /// Opens or closes the bake window (offscreen UI tests).
@@ -1374,22 +1451,11 @@ impl PainterApp {
 
         let ctx = &cc.egui_ctx;
         let load = |name: &str, img: egui::ColorImage| ctx.load_texture(name, img, egui::TextureOptions::LINEAR);
-        let materials = presets::MATERIALS
-            .iter()
-            .map(|m| load(m.name, presets::render_preview(&[PreviewLayer { fill: m.fill(), opacity: 1.0, generator: None }])))
-            .collect();
-        let smart = presets::SMART_MATERIALS
-            .iter()
-            .map(|s| {
-                let layers: Vec<PreviewLayer> = s
-                    .layers
-                    .iter()
-                    .map(|l| PreviewLayer { fill: l.fill(), opacity: l.opacity, generator: l.generator() })
-                    .collect();
-                load(s.name, presets::render_preview(&layers))
-            })
-            .collect();
-        let generators = GenKind::ALL.iter().map(|g| load(g.name(), presets::render_generator_preview(*g))).collect();
+        // Empty until the preview worker sends the first pictures.
+        let blank = |name: &str| load(name, egui::ColorImage::filled([1, 1], Color32::TRANSPARENT));
+        let materials = presets::MATERIALS.iter().map(|m| blank(m.name)).collect();
+        let smart = presets::SMART_MATERIALS.iter().map(|s| blank(s.name)).collect();
+        let generators = GenKind::ALL.iter().map(|g| blank(g.name())).collect();
         // Brush tips show as white shapes; textures as their grayscale tile.
         const THUMB: u32 = 96;
         let brushes = crate::brushes::BRUSH_ALPHAS
@@ -1407,7 +1473,7 @@ impl PainterApp {
             })
             .collect();
 
-        let shelf_previews = shelf_previews::ShelfPreviews::start(&rs, ctx, &env_baker);
+        let shelf_previews = shelf_previews::ShelfPreviews::start(&rs, ctx);
 
         let mut app = PainterApp {
             rs,
@@ -1502,6 +1568,7 @@ impl PainterApp {
             uploaded_tip: None,
             uploaded_grain: None,
             sets: Default::default(),
+            nav: Default::default(),
             pressure: 1.0,
             line_anchor: None,
         };
@@ -1636,6 +1703,7 @@ impl PainterApp {
                             if let Some(e) = self.set_engine_mut(self.sets.baking) {
                                 e.set_maps(maps, Arc::new(report));
                             }
+                            self.show_baked_model();
                             self.bake_next(ctx);
                         }
                         Err(e) if gpu::allocation_failed(&e) => {
@@ -1683,10 +1751,13 @@ impl PainterApp {
                     }
                     Ok(Ok(Some(maps))) => {
                         let report = run.report.clone();
-                        let matched = match report.matched_names {
+                        let mut matched = match report.matched_names {
                             0 => String::new(),
                             n => format!(", {n} parts matched by name"),
                         };
+                        if report.matched_parts > 0 {
+                            matched += &format!(", {} parts separated", report.matched_parts);
+                        }
                         let set_res = texture_sets::engines(&self.engine, &self.sets, self.mesh.sets.len()).get(self.sets.baking).map_or(self.engine.res, |e| e.res);
                         bake_cache::store(key, &maps, report.clone(), &self.rs.device, &self.rs.queue);
                         let at_set_size = if let Some(e) = self.set_engine_mut(self.sets.baking) {
@@ -1694,6 +1765,7 @@ impl PainterApp {
                         } else {
                             true
                         };
+                        self.show_baked_model();
                         let fit = if report.resolution < set_res && at_set_size {
                             format!(", upscaled to {set_res}²")
                         } else if report.resolution < set_res {
@@ -1994,12 +2066,20 @@ impl PainterApp {
                     }
                 }
                 Action::SetResolution(r) => {
+                    // A live preview's maps stand in for the full bake: put that back first, so
+                    // it is what gets resampled, and a preview alone never starts a full bake.
+                    self.end_preview(true);
+                    // A first bake of this set in flight would land at the old size.
+                    let baking = self.bake_job.is_some() && self.sets.baking == self.sets.active;
                     if let Err(e) = self.engine.set_resolution(r, &self.gpu_mesh, &mut self.undo) {
                         self.status = e;
                     } else {
                         self.repush_graphs();
-                        if self.engine.has_bake {
-                            // Mesh maps are baked at the texture set size; refresh them.
+                        // Mesh maps are baked at the texture set size; refresh them.
+                        if baking {
+                            // Keeps the other sets of a Bake all queued.
+                            self.start_bake_set(self.sets.active, ctx);
+                        } else if self.engine.has_bake {
                             self.start_bake(ctx);
                         }
                         self.status = format!("Texture set resolution: {r}x{r}.");
@@ -2216,77 +2296,27 @@ impl PainterApp {
             };
             if step > 0 {
                 let at = Workspace::ALL.iter().position(|w| *w == self.workspace).unwrap_or(0);
-                self.workspace = Workspace::ALL[(at + step) % Workspace::ALL.len()];
+                // Skips the workspaces whose tabs are hidden.
+                let mut next = (1..=Workspace::ALL.len()).map(|n| Workspace::ALL[(at + step * n) % Workspace::ALL.len()]);
+                self.workspace = next.find(|w| self.tab_shown(*w)).unwrap_or(self.workspace);
             }
         });
-        if ctx.egui_wants_keyboard_input() {
-            return;
+        if !ctx.egui_wants_keyboard_input() {
+            self.command_keys(ctx);
         }
-        ctx.input(|i| {
-            if i.modifiers.any() {
-                return;
-            }
-            if i.key_pressed(Key::Num1) {
-                self.tool = Tool::Paint;
-            }
-            if i.key_pressed(Key::Num2) {
-                self.tool = Tool::Eraser;
-            }
-            if i.key_pressed(Key::OpenBracket) {
-                self.brush.size = (self.brush.size / 1.15).max(2.0);
-            }
-            if i.key_pressed(Key::CloseBracket) {
-                self.brush.size = (self.brush.size * 1.15).min(800.0);
-            }
-            if i.key_pressed(Key::I) {
-                self.tool = Tool::Picker;
-            }
-            if i.key_pressed(Key::Num3) || i.key_pressed(Key::P) {
-                self.tool = Tool::PolyFill;
-            }
-            if i.key_pressed(Key::Num4) || i.key_pressed(Key::L) {
-                self.tool = Tool::Path;
-            }
-            if i.key_pressed(Key::Num5) {
-                self.tool = Tool::Clone;
-            }
-            if i.key_pressed(Key::Num6) {
-                self.tool = Tool::Smear;
-            }
-            if i.key_pressed(Key::W) {
-                self.view.show_wire_3d = !self.view.show_wire_3d;
-            }
-            if i.key_pressed(Key::X) {
-                self.brush.symmetry = if self.brush.symmetry == 1 { 0 } else { 1 };
-            }
-            if i.key_pressed(Key::F) {
-                self.cam = OrbitCam { yaw: self.cam.yaw, pitch: self.cam.pitch, fov_y: self.cam.fov_y, ..OrbitCam::default() };
-                self.cam2d.zoom = 0.0;
-            }
-            if i.key_pressed(Key::M) {
-                self.view.mode = ViewMode::Material;
-            }
-            if i.key_pressed(Key::C) {
-                let all = ViewMode::all();
-                let pos = all.iter().position(|m| *m == self.view.mode).unwrap_or(0);
-                self.view.mode = all[(pos + 1) % all.len()];
-            }
-            if i.key_pressed(Key::F1) {
-                self.layout = Layout::Split;
-            }
-            if i.key_pressed(Key::F2) {
-                self.layout = Layout::View3d;
-            }
-            if i.key_pressed(Key::F10) {
-                self.rt.enabled = !self.rt.enabled;
-            }
-            if i.key_pressed(Key::F3) {
-                self.layout = Layout::View2d;
-            }
-        });
     }
 
     // ------------------------------------------------------------------ panels
+
+    /// Whether a workspace has its tab: painting, those turned on, and the open one.
+    fn tab_shown(&self, ws: Workspace) -> bool {
+        ws == self.workspace
+            || match ws {
+                Workspace::Paint => true,
+                Workspace::Designer => self.prefs.designer_tab,
+                Workspace::ShaderMaker => self.prefs.shader_tab,
+            }
+    }
 
     fn menu_bar(&mut self, ui: &mut egui::Ui) {
         egui::MenuBar::new().ui(ui, |ui| {
@@ -2358,6 +2388,13 @@ impl PainterApp {
                     self.export.open = true;
                     ui.close();
                 }
+                let glb = ui
+                    .add_enabled(!self.export_busy(), egui::Button::new(theme::with_icon(icons::EXPORT, "Export GLB model…")))
+                    .on_hover_text("One file with the model and its textures in it. Uses the texture size and padding from Export textures.");
+                if glb.clicked() {
+                    self.export_glb(ui.ctx());
+                    ui.close();
+                }
                 ui.separator();
                 if let Some(server) = &self.mcp {
                     let mut on = server.enabled.load(std::sync::atomic::Ordering::Relaxed);
@@ -2380,7 +2417,7 @@ impl PainterApp {
                     self.pending.push(Action::Undo);
                     ui.close();
                 }
-                if ui.add_enabled(can_redo, egui::Button::new(theme::with_icon(icons::REDO, &redo_label)).shortcut_text("Ctrl+Y")).clicked() {
+                if ui.add_enabled(can_redo, egui::Button::new(theme::with_icon(icons::REDO, &redo_label)).shortcut_text(controls::hints(self.prefs.controls).redo)).clicked() {
                     self.pending.push(Action::Redo);
                     ui.close();
                 }
@@ -2399,7 +2436,8 @@ impl PainterApp {
                     ui.close();
                 }
                 ui.separator();
-                for (l, name, key) in [(Layout::Split, "3D / 2D", "F1"), (Layout::View3d, "3D only", "F2"), (Layout::View2d, "2D only", "F3")] {
+                let keys = controls::hints(self.prefs.controls);
+                for (l, name, key) in [(Layout::Split, "3D / 2D", keys.split), (Layout::View3d, "3D only", "F2"), (Layout::View2d, "2D only", "F3")] {
                     if ui.add(theme::selectable(self.layout == l, name).shortcut_text(key)).clicked() {
                         self.layout = l;
                         ui.close();
@@ -2413,7 +2451,10 @@ impl PainterApp {
                     }
                 }
                 ui.separator();
-                ui.checkbox(&mut self.view.show_wire_3d, "Wireframe (3D)  W");
+                ui.checkbox(&mut self.prefs.designer_tab, "Material Designer tab");
+                ui.checkbox(&mut self.prefs.shader_tab, "Shader Maker tab");
+                ui.separator();
+                ui.checkbox(&mut self.view.show_wire_3d, keys.wire);
                 ui.checkbox(&mut self.view.show_wire, "UV wireframe (2D)");
                 ui.checkbox(&mut self.view.show_seams_2d, "UV seams (2D)");
                 ui.checkbox(&mut self.view.show_seams_3d, "UV seams (3D)");
@@ -2422,7 +2463,7 @@ impl PainterApp {
                     ui.add(egui::Slider::new(&mut self.view.uv_wire_opacity, 0.05..=1.0).max_decimals(2));
                 });
                 ui.add(egui::Checkbox::new(&mut self.rt.enabled, "Ray traced preview (F10)"));
-                if ui.add(egui::Button::new("Frame mesh").shortcut_text("F")).clicked() {
+                if ui.add(egui::Button::new("Frame mesh").shortcut_text(keys.frame)).clicked() {
                     self.cam = OrbitCam { fov_y: self.cam.fov_y, ..OrbitCam::default() };
                     self.cam2d.zoom = 0.0;
                     ui.close();
@@ -2461,10 +2502,15 @@ impl PainterApp {
                     ui.close();
                 }
             });
-            // Workspace tabs.
-            ui.add_space(24.0);
-            ui.separator();
-            for ws in Workspace::ALL {
+            // Workspace tabs, when there is more than one to choose from.
+            let mut tabs: Vec<Workspace> = Workspace::ALL.into_iter().filter(|w| self.tab_shown(*w)).collect();
+            if tabs.len() == 1 {
+                tabs.clear();
+            } else {
+                ui.add_space(24.0);
+                ui.separator();
+            }
+            for ws in tabs {
                 let resp = theme::pill(ui, &theme::with_icon(ws.icon(), ws.name()), self.workspace == ws);
                 let keys = match ws {
                     Workspace::Designer => "Ctrl+G opens the selected layer's graph; Ctrl+PageUp / PageDown switch workspaces",
@@ -2527,6 +2573,11 @@ impl PainterApp {
                     labeled(ui, "Max samples", |ui| ui.add(egui::Slider::new(&mut self.rt.max_samples, 16..=4096).logarithmic(true)));
                     labeled(ui, "Bounces", |ui| ui.add(egui::Slider::new(&mut self.rt.bounces, 1..=12)));
                     ui.checkbox(&mut self.rt.ground, "Ground plane with shadows");
+                    let status = self.raytracer.denoise_status(ui.ctx());
+                    let hover = |name: &String| format!("A clean picture within moments. Stops at {} samples.\n{name}", crate::raytrace::DENOISED_SAMPLES);
+                    ui.add_enabled(status.is_ok(), egui::Checkbox::new(&mut self.rt.denoise, "Denoise"))
+                        .on_hover_text(status.as_ref().map(hover).unwrap_or_default())
+                        .on_disabled_hover_text(status.err().unwrap_or_default());
                 });
                 if ui
                     .add(theme::selectable(self.view.show_wire, theme::with_icon(icons::GRID_FOUR, "UV wire")))
@@ -2537,7 +2588,7 @@ impl PainterApp {
                 }
                 if ui
                     .add(theme::selectable(self.view.show_wire_3d, theme::with_icon(icons::CUBE_TRANSPARENT, "Wireframe")))
-                    .on_hover_text("Show the mesh's edges in the 3D view (W)")
+                    .on_hover_text(controls::hints(self.prefs.controls).wire_tip)
                     .clicked()
                 {
                     self.view.show_wire_3d = !self.view.show_wire_3d;
@@ -2553,7 +2604,7 @@ impl PainterApp {
                 for (l, icon, tip) in [
                     (Layout::View2d, icons::SQUARE, "2D view only (F3)"),
                     (Layout::View3d, icons::CUBE, "3D view only (F2)"),
-                    (Layout::Split, icons::COLUMNS, "3D and 2D side by side (F1)"),
+                    (Layout::Split, icons::COLUMNS, controls::hints(self.prefs.controls).split_tip),
                 ] {
                     if theme::icon_button(ui, icon, self.layout == l, 24.0).on_hover_text(tip).clicked() {
                         self.layout = l;
@@ -2583,7 +2634,7 @@ impl PainterApp {
                         }
                     })
                     .response
-                    .on_hover_text("What the views show (M: material, C: next channel)");
+                    .on_hover_text("What the views show (Up / Down: previous or next, M: material)");
                 ui.label(egui::RichText::new("Display").color(theme::TEXT_DIM));
                 ui.separator();
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -2691,7 +2742,7 @@ impl PainterApp {
                         resp
                     };
                     s(ui, "Size", &mut self.brush.size, 2.0..=800.0, false)
-                        .on_hover_text("Brush size ([ and ] to shrink / grow, Ctrl+right-drag in the view)");
+                        .on_hover_text(controls::hints(self.prefs.controls).brush_size);
                     s(ui, "Flow", &mut self.brush.flow, 0.01..=1.0, true);
                     s(ui, "Stroke opacity", &mut self.brush.opacity, 0.01..=1.0, true);
                     s(ui, "Hardness", &mut self.brush.hardness, 0.0..=0.99, true);
@@ -2737,7 +2788,7 @@ impl PainterApp {
         ui.add_space(4.0);
         ui.separator();
         ui.add_space(4.0);
-        if theme::icon_button(ui, icons::CUBE_TRANSPARENT, self.view.show_wire_3d, 34.0).on_hover_text("Wireframe in the 3D view (W)").clicked() {
+        if theme::icon_button(ui, icons::CUBE_TRANSPARENT, self.view.show_wire_3d, 34.0).on_hover_text(controls::hints(self.prefs.controls).wire_tip).clicked() {
             self.view.show_wire_3d = !self.view.show_wire_3d;
         }
         if theme::icon_button(ui, icons::FIRE, self.show_bake, 34.0).on_hover_text("Bake mesh maps…").clicked() {
@@ -2831,7 +2882,7 @@ impl PainterApp {
             btn(ui, icons::FOLDER_PLUS, "Add folder (inside the selected folder)", Some(Action::AddFolder));
             btn(ui, icons::MASK, "Add black mask", no_mask.then_some(Action::AddMask { white: false }));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                btn(ui, icons::TRASH, "Delete layer", has.then_some(Action::Delete));
+                btn(ui, icons::TRASH, "Delete layer (Del; removes the mask when the mask is selected)", has.then_some(Action::Delete));
                 btn(ui, icons::COPY, "Duplicate layer", has.then_some(Action::Duplicate));
             });
         });
@@ -3084,13 +3135,9 @@ impl PainterApp {
             labeled(ui, "Triangles", |ui| ui.label((set.tris.end - set.tris.start).to_string()));
             let res = self.engine.res;
             labeled(ui, "Size", |ui| {
-                egui::ComboBox::from_id_salt("res").selected_text(format!("{res} x {res}")).show_ui(ui, |ui| {
-                    for r in RESOLUTIONS {
-                        if ui.selectable_label(r == res, format!("{r} x {r}")).clicked() && r != res {
-                            self.pending.push(Action::SetResolution(r));
-                        }
-                    }
-                });
+                if let Some(r) = size_combo(ui, "res", res) {
+                    self.pending.push(Action::SetResolution(r));
+                }
             });
             ui.label(egui::RichText::new("Changing size resamples every painted layer; stroke history is cleared.").small().color(theme::TEXT_DIM));
 
@@ -3275,7 +3322,7 @@ impl PainterApp {
 
             section(ui, "Key light");
             ui.checkbox(&mut v.key.on, theme::with_icon(icons::SUN, "Directional light with shadows"))
-                .on_hover_text("A sun-like light on top of the environment: crisp highlights and contact shadows. It turns with the environment rotation (Shift+right-drag).");
+                .on_hover_text(controls::hints(self.prefs.controls).env_rotate);
             if v.key.on {
                 slider(ui, "Intensity", &mut v.key.intensity, 0.0..=8.0);
                 slider(ui, "Direction", &mut v.key.azimuth, -180.0..=180.0);
@@ -3485,7 +3532,13 @@ impl PainterApp {
 
     fn bake_window(&mut self, ctx: &egui::Context) {
         const BAKE_WIDTH: f32 = 520.0;
-        let mut open = self.show_bake;
+        if !self.show_bake {
+            if std::mem::take(&mut self.bake_preview.showing_model) && self.view.mode == ViewMode::BakedModel {
+                self.view.mode = ViewMode::Material;
+            }
+            return;
+        }
+        let mut open = true;
         // Against the right edge, so the 3D view (and the gizmos in it) stays visible.
         let screen = ctx.content_rect();
         egui::Window::new("Bake Mesh Maps")
@@ -3515,6 +3568,11 @@ impl PainterApp {
                     s.high_poly = rfd::FileDialog::new().add_filter("Mesh (FBX, OBJ)", &crate::import::EXTENSIONS).pick_file();
                 }
             });
+            if s.high_poly.is_none() {
+                labeled(ui, "Rounded edges", |ui| ui.add(egui::Slider::new(&mut s.round_edges, 0.0..=2.0).max_decimals(2).suffix(" %")))
+                    .on_hover_text("Softens hard edges in the normal and curvature maps, like Blender's Bevel node. Radius in percent of the model size; 0 is off (curvature then uses 0.4 %).");
+                ui.checkbox(&mut s.round_parts, "Blend separate parts").on_hover_text("Bevel and curvature also where separate mesh parts meet.");
+            }
             if let Some(path) = s.high_poly.clone() {
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new(path.display().to_string()).small().color(theme::TEXT_DIM));
@@ -3532,6 +3590,8 @@ impl PainterApp {
                 section(ui, "Projection");
                 ui.checkbox(&mut s.match_by_name, "Match by mesh name")
                     .on_hover_text("Each low-poly part only receives detail from the high-poly part with the same name (_low / _high suffixes are ignored), so parts close together can't bleed into each other.");
+                ui.checkbox(&mut s.match_parts, "Separate parts automatically")
+                    .on_hover_text("Pairs the loose pieces of both meshes by shape and position, so touching parts don't print on each other. Needs no names; pieces it can't tell apart stay together.");
                 labeled(ui, "Cage mesh", |ui| {
                     match s.cage.clone() {
                         Some(p) => {
@@ -3632,6 +3692,20 @@ impl PainterApp {
             let s = &mut self.bake_settings;
 
             section(ui, "Quality");
+            let res = self.engine.res;
+            labeled(ui, "Texture size", |ui| {
+                // Like the Bake button: not while a bake is running.
+                ui.add_enabled_ui(self.bake_job.is_none(), |ui| {
+                    if let Some(r) = size_combo(ui, "bake size", res) {
+                        self.pending.push(Action::SetResolution(r));
+                    }
+                })
+                .response
+                .on_hover_text("The size of this texture set, which its mesh maps are baked at. Changing it resamples every painted layer and clears undo history.");
+            });
+            if res < 1024 {
+                ui.label(egui::RichText::new("Small textures blur edges and AO. 2048 is a good size to bake at.").small().color(Color32::from_rgb(240, 190, 90)));
+            }
             labeled(ui, "Preset", |ui| {
                 egui::ComboBox::from_id_salt("bake quality").selected_text(s.quality.name()).show_ui(ui, |ui| {
                     for q in Quality::ALL {
@@ -3647,12 +3721,12 @@ impl PainterApp {
             labeled(ui, "AO rays", |ui| ui.add(egui::Slider::new(&mut s.ao_rays, 4..=512)));
             labeled(ui, "Thickness rays", |ui| ui.add(egui::Slider::new(&mut s.thickness_rays, 0..=256)));
             labeled(ui, "Sky rays", |ui| ui.add(egui::Slider::new(&mut s.sky_rays, 0..=256)));
+            let baked_res = res.min(bake::MAX_BAKE_RES);
             ui.label(
                 egui::RichText::new(format!(
-                    "{} rays per texel · {:.0}M rays at {}²",
+                    "{} rays per texel · {:.0}M rays at {baked_res}²",
                     s.total_rays_per_texel(),
-                    s.total_rays_per_texel() as f64 * (self.engine.res as f64).powi(2) / 1e6,
-                    self.engine.res
+                    s.total_rays_per_texel() as f64 * (baked_res as f64).powi(2) / 1e6
                 ))
                 .small()
                 .color(theme::TEXT_DIM),
@@ -3709,6 +3783,7 @@ impl PainterApp {
             });
         });
         self.show_bake = open;
+        self.bake_preview.showing_model = self.view.mode == ViewMode::BakedModel;
     }
 
     fn fix_properties(&mut self, ui: &mut egui::Ui, map: usize) {
@@ -3984,7 +4059,19 @@ impl PainterApp {
         resp.clone().on_hover_text(format!("Needs maps that weren't baked: {}. Bake them for this to look right.", crate::engine::map_names(missing)));
     }
 
-    /// A note under a mask that reads maps the bake left out.
+    /// Every view mode in menu order, the bake's custom maps last.
+    fn view_modes(&self) -> Vec<ViewMode> {
+        let mut modes = ViewMode::all();
+        modes.extend(self.bake_settings.custom.iter().map(|c| ViewMode::Custom(c.id)));
+        modes
+    }
+
+    fn step_view_mode(&mut self, by: isize) {
+        let modes = self.view_modes();
+        let at = modes.iter().position(|m| *m == self.view.mode).unwrap_or(0) as isize;
+        self.view.mode = modes[(at + by).rem_euclid(modes.len() as isize) as usize];
+    }
+
     /// What a view mode is called; custom maps by their names.
     fn mode_name(&self, mode: ViewMode) -> String {
         match mode {
@@ -3993,6 +4080,7 @@ impl PainterApp {
         }
     }
 
+    /// A note under a mask that reads maps the bake left out.
     fn missing_maps_note(&mut self, ui: &mut egui::Ui, idx: usize) {
         let Some(mask) = self.engine.layers.get(idx).and_then(|l| l.mask.as_ref()) else { return };
         let mut needs = mask.generator.map_or(0, |g| g.needs_maps());
@@ -5157,7 +5245,7 @@ impl PainterApp {
     }
 
     fn try_begin_stroke(&mut self, kind: ViewKind, at: Vec2) {
-        let erase = self.tool == Tool::Eraser;
+        let erase = self.erasing();
         if self.begin_stroke_on_target(kind, at, erase) {
             let stamp = self.make_stamp(at, None, self.pressure);
             self.paint_stamps(kind, &[stamp]);
@@ -5304,7 +5392,7 @@ impl PainterApp {
             mat,
             mask_value: self.brush.mask_value,
             opacity: self.brush.opacity,
-            erase: self.tool == Tool::Eraser,
+            erase: self.erasing(),
             grain: self.grain_params(),
             mode,
             stencil,
@@ -5380,6 +5468,7 @@ impl PainterApp {
                 self.undo.push("Paint stroke", crate::undo::Edit::Stroke(entry));
             }
         }
+        self.nav.inverted = false;
     }
 
     /// Scroll zoom per point of scrolling, with the user's speed and direction.
@@ -5388,19 +5477,9 @@ impl PainterApp {
     }
 
     fn view_input(&mut self, ui: &egui::Ui, kind: ViewKind, rect: Rect, resp: &egui::Response) {
-        let (hover, pressed, down, mods, delta, scroll) = ui.input(|i| {
-            (
-                i.pointer.hover_pos(),
-                i.pointer.primary_pressed(),
-                i.pointer.primary_down(),
-                i.modifiers,
-                i.pointer.delta(),
-                i.smooth_scroll_delta.y,
-            )
-        });
+        let (hover, pressed, down, mods) = ui.input(|i| (i.pointer.hover_pos(), i.pointer.primary_pressed(), i.pointer.primary_down(), i.modifiers));
         let ppp = self.ppp;
         let local = |p: egui::Pos2| Vec2::new((p.x - rect.min.x) * ppp, (p.y - rect.min.y) * ppp);
-        use egui::PointerButton as B;
 
         // Pen pressure arrives with touch events; mice never send them.
         let touch = ui.input(|i| {
@@ -5415,68 +5494,15 @@ impl PainterApp {
             _ => {}
         }
 
-        // A pen's side button pans like the middle mouse button: winit drops it (see
+        // A pen's side button navigates like the middle mouse button: winit drops it (see
         // `crate::pen`), so it's read here. Either one held makes the pen navigate, not paint.
         let pen_pan = crate::pen::barrel_down() && hover.is_some_and(|p| rect.contains(p)) && resp.hovered();
-        let middle_drag = resp.dragged_by(B::Middle) || pen_pan;
         let navigating = pen_pan || ui.input(|i| i.pointer.middle_down());
 
-        // Navigation.
-        match kind {
-            ViewKind::V3d => {
-                let orbit = (resp.dragged_by(B::Primary) && mods.alt)
-                    || (resp.dragged_by(B::Secondary) && !mods.alt && !mods.shift && !mods.ctrl);
-                if orbit {
-                    let k = 0.008 * self.prefs.orbit_speed;
-                    self.cam.yaw -= delta.x * k;
-                    self.cam.pitch = (self.cam.pitch + delta.y * k).clamp(-1.55, 1.55);
-                }
-                if middle_drag {
-                    let (right, up) = self.cam.basis();
-                    let k = self.cam.dist * 0.0016;
-                    self.cam.target += (-right * delta.x + up * delta.y) * k;
-                }
-                if resp.dragged_by(B::Secondary) && mods.alt {
-                    self.cam.dist = (self.cam.dist * (delta.y * 0.01).exp()).clamp(0.3, 40.0);
-                }
-                if resp.dragged_by(B::Secondary) && mods.shift {
-                    self.view.env_rotation += delta.x * 0.01;
-                }
-                if resp.dragged_by(B::Secondary) && mods.ctrl {
-                    self.brush.size = (self.brush.size + delta.x).clamp(2.0, 800.0);
-                    self.brush.hardness = (self.brush.hardness - delta.y * 0.005).clamp(0.0, 0.99);
-                }
-                if resp.hovered() && scroll != 0.0 {
-                    self.cam.dist = (self.cam.dist * (-scroll * self.zoom_rate()).exp()).clamp(0.3, 40.0);
-                }
-                if resp.double_clicked() && mods.alt {
-                    if let Some(p) = hover {
-                        let size = Vec2::new(self.views.view3d.size[0] as f32, self.views.view3d.size[1] as f32);
-                        let (o, d) = self.cam.ray(local(p), size);
-                        if let Some(hit) = self.bvh.raycast(o, d) {
-                            self.cam.target = hit.pos;
-                        }
-                    }
-                }
-            }
-            ViewKind::V2d => {
-                if middle_drag || resp.dragged_by(B::Secondary) || (resp.dragged_by(B::Primary) && mods.alt) {
-                    self.cam2d.pan += Vec2::new(delta.x, delta.y) * ppp;
-                }
-                if resp.hovered() && scroll != 0.0 {
-                    if let Some(p) = hover {
-                        // Zoom about the cursor.
-                        let size = self.views.view2d.size;
-                        let center = Vec2::new(size[0] as f32, size[1] as f32) * 0.5;
-                        let cursor = local(p);
-                        let f = (scroll * self.zoom_rate()).exp();
-                        let anchor = cursor - center - self.cam2d.pan;
-                        self.cam2d.zoom *= f;
-                        self.cam2d.pan -= anchor * (f - 1.0);
-                    }
-                }
-            }
+        if self.views_blocked() {
+            return;
         }
+        self.view_navigation(ui, kind, rect, resp, pen_pan);
 
         // The bake window's gizmo (direction arrow, point marker) comes first.
         if kind == ViewKind::V3d {
@@ -5586,6 +5612,7 @@ impl PainterApp {
             } else if pressed && in_view && mods.ctrl && self.stroke.is_none() && resp.hovered() && self.tool == Tool::Clone {
                 self.set_clone_source(kind, local(p));
             } else if pressed && in_view && !mods.alt && self.stroke.is_none() && resp.hovered() {
+                self.nav.inverted = controls::inverts(self.prefs.controls, mods);
                 // Shift+click: a straight line from where the last stroke ended.
                 let anchor = self.line_anchor.filter(|a| mods.shift && a.view == kind && a.key == self.view_key(kind));
                 match anchor {
@@ -5612,6 +5639,10 @@ impl PainterApp {
             return;
         }
         let resp = ui.allocate_rect(rect, Sense::click_and_drag());
+        self.note_hovered_view(kind, resp.contains_pointer());
+        if kind == ViewKind::V2d {
+            self.nav.view2d_rect = Some(rect);
+        }
         self.view_input(ui, kind, rect, &resp);
         // A shelf item goes to the texture set under the pointer, which lights up while it's dragged over.
         let drop_set = resp
@@ -5644,14 +5675,17 @@ impl PainterApp {
                 let engines = texture_sets::engines(&self.engine, &self.sets, self.mesh.sets.len());
                 self.views.render_3d(&self.rs, size, &engines, &self.env, &self.gpu_mesh, &self.cam, &self.view, Some(&self.overlays));
                 self.drew_3d = true;
-                // Path tracing replaces the 3D view while it's idle. Painting and
-                // the map display modes use the raster view, which reacts instantly.
+                // Path tracing replaces the 3D view. Painting and the map
+                // display modes use the raster view, which reacts instantly.
                 if self.rt.enabled && self.stroke.is_none() && self.view.mode == ViewMode::Material {
                     let engines = texture_sets::engines(&self.engine, &self.sets, self.mesh.sets.len());
-                    if self.raytracer.render(&self.rs, size, &engines, &self.env, &self.cam, &self.view, &self.rt) {
+                    if self.raytracer.render(ui.ctx(), &self.rs, size, &engines, &self.env, &self.cam, &self.view, &self.rt) {
                         ui.ctx().request_repaint();
                     }
-                    rt_view = self.raytracer.egui_id;
+                    // The raster view stands in until there is a first picture.
+                    rt_view = self.raytracer.picture();
+                } else {
+                    self.raytracer.hide();
                 }
             }
             ViewKind::V2d => {
@@ -5690,7 +5724,7 @@ impl PainterApp {
         let label = match kind {
             ViewKind::V3d if rt_view.is_some() => {
                 let state = if self.raytracer.converged(&self.rt) { "done" } else { "refining" };
-                format!("Ray traced · {}/{} spp ({state})", self.raytracer.samples, self.rt.max_samples)
+                format!("Ray traced · {}/{} spp ({state})", self.raytracer.shown_samples(), self.raytracer.target_samples(&self.rt))
             }
             _ => self.mode_name(self.view.mode),
         };
@@ -5709,7 +5743,7 @@ impl PainterApp {
 
         // Brush cursor.
         let alt = ui.input(|i| i.modifiers.alt);
-        if let Some(p) = resp.hover_pos() {
+        if let Some(p) = resp.hover_pos().filter(|_| !self.views_blocked()) {
             if self.tool != Tool::Picker && !alt && self.paint_blocked().is_some() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
                 let note = format!("No painting in {}", self.mode_name(self.view.mode));
@@ -5746,11 +5780,14 @@ impl PainterApp {
         }
         self.update_poly_highlight();
         if !self.drew_3d {
+            // The scene may change while the view is away.
+            self.raytracer.hide();
             let size = self.views.view3d.size;
             let engines = texture_sets::engines(&self.engine, &self.sets, self.mesh.sets.len());
             self.views.render_3d(&self.rs, size, &engines, &self.env, &self.gpu_mesh, &self.cam, &self.view, Some(&self.overlays));
         }
         self.drew_3d = false;
+        self.controls_end_frame(ctx);
     }
 
     // ------------------------------------------------------------------ windows
@@ -5822,38 +5859,16 @@ impl PainterApp {
     fn help_window(&mut self, ctx: &egui::Context) {
         let mut open = self.show_help;
         egui::Window::new("Controls").open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
-            egui::Grid::new("help").striped(true).show(ui, |ui| {
-                for (k, v) in [
-                    ("LMB", "Paint / erase"),
-                    ("Alt + LMB  or  RMB", "Orbit (3D) · pan (2D)"),
-                    ("MMB", "Pan"),
-                    ("Alt + RMB / Wheel", "Zoom"),
-                    ("Shift + RMB", "Rotate environment"),
-                    ("Ctrl + RMB", "Brush size (→) / hardness (↑)"),
-                    ("Alt + double-click", "Set orbit center on the mesh"),
-                    ("3D mouse", "Twist / tilt: turn · push: move · pull: zoom · side buttons: frame"),
-                    ("[  ]", "Brush size"),
-                    ("Shift + click", "Straight line from the last stroke"),
-                    ("Ctrl+G", "Material Designer (the selected layer's graph)"),
-                    ("Ctrl+PageUp / PageDown", "Switch workspace"),
-                    ("1 / 2 / I", "Paint / Eraser / Pick material"),
-                    ("X", "Toggle X symmetry"),
-                    ("F", "Frame mesh"),
-                    ("M / C", "Material view / cycle channels"),
-                    ("F1 / F2 / F3", "3D+2D / 3D / 2D"),
-                    ("Ctrl+Z / Ctrl+Y", "Undo / redo"),
-                    ("Ctrl+S / Ctrl+Shift+S", "Save / save as"),
-                    ("Ctrl+O", "Open project"),
-                    ("Ctrl+Shift+E", "Export textures"),
-                    ("Double-click (shelf)", "Add to the layer stack"),
-                    ("Drag (shelf)", "Drop on a view or in the layer stack"),
-                    ("Ctrl + wheel (shelf)", "Thumbnail size"),
-                    ("Drag (layers)", "Reorder; drop on a folder's middle to put it inside"),
-                ] {
-                    ui.label(egui::RichText::new(k).strong());
-                    ui.label(v);
-                    ui.end_row();
-                }
+            // Blender has more keys than a small screen has room for.
+            let height = ui.ctx().content_rect().height() - 80.0;
+            egui::ScrollArea::vertical().max_height(height).min_scrolled_height(height).show(ui, |ui| {
+                egui::Grid::new("help").striped(true).show(ui, |ui| {
+                    for (k, v) in controls::help(self.prefs.controls) {
+                        ui.label(egui::RichText::new(*k).strong());
+                        ui.label(*v);
+                        ui.end_row();
+                    }
+                });
             });
         });
         self.show_help = open;
@@ -5898,17 +5913,23 @@ impl eframe::App for PainterApp {
             self.window_title = title;
         }
         if let Some(p) = &mut self.shelf_previews
-            && !p.pump(&self.rs, &ctx, &mut self.shelf)
+            && !p.pump(&mut self.shelf)
         {
             self.shelf_previews = None;
         }
-        self.path_keys(&ctx);
+        // A radial control or menu has the keys first.
+        let modal = self.controls_modal(&ctx);
+        if !modal {
+            self.path_keys(&ctx);
+        }
         self.update_live_path(&ctx);
-        self.shortcuts(&ctx);
+        if !modal {
+            self.shortcuts(&ctx);
+        }
         self.process_actions(&ctx);
         self.process_mcp(&ctx);
 
-        egui::Panel::top("menu").frame(theme::bar().inner_margin(egui::Margin::symmetric(10, 5))).show(ui, |ui| self.menu_bar(ui));
+        egui::Panel::top("menu").frame(theme::bar().inner_margin(egui::Margin::symmetric(10, 2))).show(ui, |ui| self.menu_bar(ui));
         let paint = self.workspace == Workspace::Paint;
         if paint {
             egui::Panel::top("toolbar")
@@ -5917,7 +5938,7 @@ impl eframe::App for PainterApp {
                 .show(ui, |ui| self.context_toolbar(ui));
         }
         egui::Panel::bottom("status").exact_size(24.0).frame(theme::bar()).show(ui, |ui| self.status_bar(ui));
-        if paint {
+        if paint && !self.toolbar_hidden() {
         egui::Panel::left("tools")
             .exact_size(56.0)
             .frame(theme::card(theme::PANEL).inner_margin(egui::Margin::symmetric(7, 10)))
@@ -5961,6 +5982,7 @@ impl eframe::App for PainterApp {
         self.crash_window(&ctx);
         self.welcome_window(&ctx);
         self.library_window(&ctx);
+        self.controls_overlay(&ctx);
         // Settings changed in the bake window show on the next frame.
         self.update_cage_preview(&ctx);
 
