@@ -29,6 +29,8 @@ pub enum ViewMode {
     Normal,
     Map(usize),
     Custom(u32),
+    /// The bare model with only what the bake gave it: normal and occlusion on plain gray.
+    BakedModel,
     WorldNormal,
     Position,
     MissedRays,
@@ -49,6 +51,7 @@ impl ViewMode {
 
     pub fn all() -> Vec<ViewMode> {
         let mut v = Self::CHANNELS.to_vec();
+        v.push(ViewMode::BakedModel);
         v.extend((0..crate::engine::MAPS.len()).map(ViewMode::Map));
         v.extend([ViewMode::WorldNormal, ViewMode::Position, ViewMode::MissedRays]);
         v
@@ -71,7 +74,13 @@ impl ViewMode {
             ViewMode::WorldNormal => 19,
             ViewMode::Position => 20,
             ViewMode::MissedRays => 21,
+            ViewMode::BakedModel => 26,
         }
+    }
+
+    /// Whether the view shows a lit surface (tone mapped, with post effects), not raw data.
+    pub fn lit(self) -> bool {
+        matches!(self, ViewMode::Material | ViewMode::BakedModel)
     }
 
     pub fn name(self) -> &'static str {
@@ -91,6 +100,7 @@ impl ViewMode {
             ViewMode::WorldNormal => "World Space Normal",
             ViewMode::Position => "Position",
             ViewMode::MissedRays => "Missed Rays",
+            ViewMode::BakedModel => "Baked Model",
         }
     }
 }
@@ -140,12 +150,57 @@ impl OrbitCam {
         let (sp, cp) = self.pitch.sin_cos();
         self.target + Vec3::new(cp * sy, sp, cp * cy) * self.dist
     }
+    /// Up for the camera: the direction the eye moves as the pitch grows. World up
+    /// tilted with the view, so the view is defined looking straight down and past it.
+    fn up(&self) -> Vec3 {
+        let (sy, cy) = self.yaw.sin_cos();
+        let (sp, cp) = self.pitch.sin_cos();
+        Vec3::new(-sp * sy, cp, -sp * cy)
+    }
+    /// Turntable orbit, free to go over the top. Upside down the yaw runs the other
+    /// way, so the picture still follows the mouse.
+    pub fn turn(&mut self, yaw: f32, pitch: f32) {
+        let yaw = if self.pitch.cos() < -1e-4 { -yaw } else { yaw };
+        self.yaw = wrap_angle(self.yaw + yaw);
+        self.pitch = wrap_angle(self.pitch + pitch);
+    }
+    /// Moves the view so that what's `depth` away follows a drag of `drag` in a view
+    /// `height` tall (same unit, y down).
+    pub fn pan(&mut self, drag: Vec2, height: f32, depth: f32) {
+        let (right, up) = self.basis();
+        let k = 2.0 * depth * (self.fov_y * 0.5).tan() / height.max(1.0);
+        self.target += (-right * drag.x + up * drag.y) * k;
+    }
+    /// One of the six axis views, keeping the target and distance.
+    pub fn look(&mut self, view: AxisView) {
+        (self.yaw, self.pitch) = view.angles();
+    }
+    /// The axis view next to the nearest one, toward `right` or `up` (one of them, -1, 0
+    /// or 1): Blender's Alt+MMB drag.
+    pub fn snap_toward(&mut self, right: i8, up: i8) {
+        use std::f32::consts::{FRAC_PI_2, PI};
+        let nearest = |a: f32| (a / FRAC_PI_2).round() * FRAC_PI_2;
+        let (mut yaw, mut pitch) = (nearest(self.yaw), nearest(self.pitch));
+        if right != 0 {
+            // From the top or bottom, sideways goes to a side.
+            if pitch.cos().abs() < 0.5 {
+                pitch = 0.0;
+            }
+            yaw += f32::from(right) * FRAC_PI_2;
+        }
+        pitch += f32::from(up) * FRAC_PI_2;
+        // Upright again past the poles.
+        if pitch.cos() < -0.5 {
+            (yaw, pitch) = (yaw + PI, wrap_angle(PI - pitch));
+        }
+        (self.yaw, self.pitch) = (wrap_angle(yaw), wrap_angle(pitch));
+    }
     pub fn view_proj(&self, aspect: f32) -> Mat4 {
-        perspective_rh(self.fov_y, aspect.max(1e-3), NEAR, FAR) * look_at_rh(self.eye(), self.target, Vec3::Y)
+        perspective_rh(self.fov_y, aspect.max(1e-3), NEAR, FAR) * look_at_rh(self.eye(), self.target, self.up())
     }
     pub fn basis(&self) -> (Vec3, Vec3) {
         let fwd = (self.target - self.eye()).normalize();
-        let right = fwd.cross(Vec3::Y).normalize();
+        let right = fwd.cross(self.up()).normalize();
         (right, right.cross(fwd))
     }
     /// World-space ray through a pixel of a viewport of `size` pixels.
@@ -155,6 +210,39 @@ impl OrbitCam {
         let far = inv.project_point3(ndc.extend(1.0));
         let eye = self.eye();
         (eye, (far - eye).normalize())
+    }
+}
+
+/// An angle brought into -π..π.
+pub fn wrap_angle(a: f32) -> f32 {
+    use std::f32::consts::{PI, TAU};
+    (a + PI).rem_euclid(TAU) - PI
+}
+
+/// Blender's axis views of an imported model. Blender is Z up and its front view looks
+/// along +Y; its exporters turn that into this app's Y up with the front facing +Z.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AxisView {
+    Front,
+    Back,
+    Right,
+    Left,
+    Top,
+    Bottom,
+}
+
+impl AxisView {
+    /// Yaw and pitch of the camera.
+    fn angles(self) -> (f32, f32) {
+        use std::f32::consts::{FRAC_PI_2, PI};
+        match self {
+            AxisView::Front => (0.0, 0.0),
+            AxisView::Back => (PI, 0.0),
+            AxisView::Right => (FRAC_PI_2, 0.0),
+            AxisView::Left => (-FRAC_PI_2, 0.0),
+            AxisView::Top => (0.0, FRAC_PI_2),
+            AxisView::Bottom => (0.0, -FRAC_PI_2),
+        }
     }
 }
 
@@ -296,6 +384,8 @@ pub enum OverlaySlot {
     Cage = 0,
     /// Polygon fill: the faces under the cursor.
     Selection = 1,
+    /// Painted bake skew, tinted on the low poly while its brush is on.
+    Skew = 2,
 }
 
 /// Triangles and lines of one overlay slot.
@@ -309,7 +399,7 @@ struct OverlayBuffers {
 /// (viewport, MCP renders) shows the same.
 #[derive(Default)]
 pub struct Overlays {
-    slots: [OverlayBuffers; 2],
+    slots: [OverlayBuffers; 3],
 }
 
 impl Overlays {
@@ -814,7 +904,8 @@ impl ViewRenderer {
             light: [s.env_rotation, s.exposure, s.env_intensity, (RADIANCE_MIPS - 1) as f32],
             params: [s.mode.index() as f32, s.height_strength, 1.0 / res, res],
             view2d: [0.0; 4],
-            size: [size[0] as f32, size[1] as f32, s.ao_strength, 0.0],
+            // The baked model shows its occlusion in full.
+            size: [size[0] as f32, size[1] as f32, if s.mode == ViewMode::BakedModel { 1.0 } else { s.ao_strength }, 0.0],
             extra: [
                 if s.use_baked_normal && engine.has_bake { 1.0 } else { 0.0 },
                 if engine.has_bake { 1.0 } else { 0.0 },
@@ -999,7 +1090,7 @@ impl ViewRenderer {
         }
         let t = &self.view3d;
         let (hdr, display) = (t.resolve.as_ref().expect("3D view is HDR"), t.display.as_ref().expect("3D view has a display image"));
-        let raw = settings.mode != ViewMode::Material;
+        let raw = !settings.mode.lit();
         self.post.record(rs, &mut encoder, hdr, &display.view, &settings.post, settings.exposure, raw);
         rs.queue.submit([encoder.finish()]);
     }
@@ -1049,5 +1140,79 @@ impl ViewRenderer {
             }
         }
         rs.queue.submit([encoder.finish()]);
+    }
+}
+
+#[cfg(test)]
+mod camera_tests {
+    use super::*;
+    use std::f32::consts::{FRAC_PI_2, PI};
+
+    fn close(a: Vec3, b: Vec3) -> bool {
+        a.distance(b) < 1e-4
+    }
+
+    #[test]
+    fn axis_views_show_blenders_sides() {
+        let mut cam = OrbitCam { dist: 2.0, ..Default::default() };
+        // Where the eye is, what is right on screen and what is up.
+        let cases = [
+            (AxisView::Front, Vec3::Z, Vec3::X, Vec3::Y),
+            (AxisView::Back, -Vec3::Z, -Vec3::X, Vec3::Y),
+            (AxisView::Right, Vec3::X, -Vec3::Z, Vec3::Y),
+            (AxisView::Left, -Vec3::X, Vec3::Z, Vec3::Y),
+            (AxisView::Top, Vec3::Y, Vec3::X, -Vec3::Z),
+            (AxisView::Bottom, -Vec3::Y, Vec3::X, Vec3::Z),
+        ];
+        for (view, eye, right, up) in cases {
+            cam.look(view);
+            let (r, u) = cam.basis();
+            assert!(close(cam.eye(), eye * 2.0) && close(r, right) && close(u, up), "{view:?}: {} {r} {u}", cam.eye());
+            assert!(cam.view_proj(1.5).is_finite());
+        }
+    }
+
+    #[test]
+    fn the_turntable_goes_over_the_top() {
+        let mut cam = OrbitCam { yaw: 0.0, pitch: 0.0, ..Default::default() };
+        for _ in 0..20 {
+            cam.turn(0.0, 0.1);
+        }
+        assert!((cam.pitch - 2.0).abs() < 1e-4, "{}", cam.pitch);
+        assert!(cam.basis().1.y < 0.0, "upside down");
+        cam.turn(0.1, 0.0);
+        assert!((cam.yaw + 0.1).abs() < 1e-4, "the yaw runs the other way: {}", cam.yaw);
+    }
+
+    #[test]
+    fn panning_keeps_the_point_under_the_cursor() {
+        let mut cam = OrbitCam { yaw: 0.7, pitch: 0.4, dist: 4.0, target: Vec3::new(0.2, -0.1, 0.3), ..Default::default() };
+        let size = Vec2::new(800.0, 600.0);
+        let at = Vec2::new(500.0, 200.0);
+        let (o, d) = cam.ray(at, size);
+        let forward = (cam.target - o).normalize();
+        let depth = 3.0;
+        let point = o + d * (depth / d.dot(forward));
+        let drag = Vec2::new(-120.0, 70.0);
+        cam.pan(drag, size.y, depth);
+        let p = cam.view_proj(size.x / size.y).project_point3(point);
+        let screen = Vec2::new((p.x + 1.0) * 0.5 * size.x, (1.0 - p.y) * 0.5 * size.y);
+        assert!(screen.distance(at + drag) < 0.05, "{screen}");
+    }
+
+    #[test]
+    fn alt_drag_steps_between_axis_views() {
+        let mut cam = OrbitCam { yaw: 0.2, pitch: 0.1, ..Default::default() };
+        cam.snap_toward(1, 0);
+        assert!((cam.yaw - FRAC_PI_2).abs() < 1e-4 && cam.pitch.abs() < 1e-4, "right of front");
+        cam.snap_toward(0, 1);
+        assert!((cam.pitch - FRAC_PI_2).abs() < 1e-4, "then the top");
+        cam.snap_toward(0, 1);
+        assert!((wrap_angle(cam.yaw + FRAC_PI_2)).abs() < 1e-4 && cam.pitch.abs() < 1e-4, "over the top to the left: {} {}", cam.yaw, cam.pitch);
+        cam.look(AxisView::Front);
+        cam.snap_toward(-1, 0);
+        assert!((cam.yaw + FRAC_PI_2).abs() < 1e-4);
+        cam.snap_toward(-1, 0);
+        assert!((cam.yaw.abs() - PI).abs() < 1e-4);
     }
 }

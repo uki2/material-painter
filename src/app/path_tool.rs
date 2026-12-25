@@ -457,19 +457,24 @@ impl PainterApp {
             egui::RichText::new(if n == 0 {
                 "Click to place points on the mesh or the UV map. Try a stitch brush tip."
             } else {
-                "Drag points to shape · click the curve to add one · right-click removes · Backspace removes the last"
+                "Drag points to shape · click the curve to add one · right-click removes · Backspace or Delete removes the last"
             })
             .small()
             .color(theme::TEXT_DIM),
         );
     }
 
-    /// Path keys: Enter applies, Esc clears, Backspace removes the last point.
+    /// Path keys: Enter applies, Esc clears, Backspace or Delete removes the last point.
     pub(super) fn path_keys(&mut self, ctx: &egui::Context) {
         if self.tool != super::Tool::Path || ctx.egui_wants_keyboard_input() {
             return;
         }
-        let (enter, esc, back) = ctx.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape), i.key_pressed(egui::Key::Backspace)));
+        // With points down, Delete is taken here, so it doesn't delete the layer too.
+        let points = self.workspace == super::Workspace::Paint && !self.path.points.is_empty();
+        let (enter, esc, back) = ctx.input_mut(|i| {
+            let delete = points && i.consume_key(egui::Modifiers::NONE, egui::Key::Delete);
+            (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape), delete || i.key_pressed(egui::Key::Backspace))
+        });
         if enter {
             self.apply_path();
         }
