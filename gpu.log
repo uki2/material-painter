@@ -1,0 +1,41 @@
+[1m[92m    Updating[0m crates.io index
+[1m[92m   Compiling[0m material_painter v0.1.8 (/home/runner/work/material-painter/material-painter)
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 2m 33s
+[1m[92m     Running[0m unittests src/main.rs (target/release/build/material_painter/06c051cf51b278d7/out/material_painter-06c051cf51b278d7)
+
+running 25 tests
+test app::project_io::tests::bake_rounding_survives_a_save ... ok
+test app::project_io::tests::new_projects_start_from_default_bake_settings ... ok
+test bake::surface::tests::surface_tiles_of_any_size_bake_the_same ... ok
+test bake::tests::bake_averaged_normals_close_hard_edges ...   0.000% missed, 0.762% filled from the nearest surface
+  0.000% missed, 0.000% filled from the nearest surface
+  high-poly normals across hard edges agree: 0.539 along face normals, 1.000 averaged
+ok
+test bake::tests::bake_high_to_low_pair ... ok
+test bake::tests::bake_ignores_backfaces ...   0.000% missed, 0.000% filled from the nearest surface
+  0.000% missed, 0.000% filled from the nearest surface
+  mean height: 0.500 ignoring backfaces, 0.750 without
+ok
+test bake::tests::bake_low_poly_maps ...   Rounded Cube (low poly): 8112 tris, 1 parts, 0 feature edges, 8.35s GPU, 0.000% missed
+  Torus (low poly): 16384 tris, 1 parts, 0 feature edges, 23.28s GPU, 0.000% missed
+  Material Ball (low poly): 29872 tris, 7 parts, 0 feature edges, 0.00s GPU, 0.000% missed
+ok
+test bake::tests::bake_never_misses ...   18.661% missed, 0.000% filled from the nearest surface
+  0.000% missed, 18.661% filled from the nearest surface
+  auto-fix: FixReport { raised: 835, lowered: 0, unreachable: 0 }
+  0.000% missed, 0.000% filled from the nearest surface
+  bulge normals, filled vs fitted cage: 0.928
+ok
+test bake::tests::bake_rounds_hard_edges ...   Hard Box (low poly): 12 tris, 1 parts, 12 feature edges, 0.90s GPU, 0.000% missed
+  Hard Box (low poly): 12 tris, 1 parts, 12 feature edges, 0.89s GPU, 0.000% missed
+  Sphere (low poly): 9216 tris, 1 parts, 0 feature edges, 1.74s GPU, 0.000% missed
+ok
+test bake::tests::bake_self_projection_is_flat ...   rounded_cube_high (high poly): 8112 tris, 1 parts, 0 feature edges, 7.52s GPU, 0.000% missed
+  normal tilt inside islands: p99.9 0.0039, max 0.0043, 0 texels over 0.05
+ok
+test bake::tests::bake_skips_maps_left_out ...   Material Ball (low poly): 29872 tris, 7 parts, 0 feature edges, 0.10s GPU, 0.000% missed
+ok
+test bake_cache::tests::bake_cache_round_trip ... [1m[91merror[0m: test failed, to rerun pass `--bin material_painter`
+
+Caused by:
+  process didn't exit successfully: `/home/runner/work/material-painter/material-painter/target/release/build/material_painter/06c051cf51b278d7/out/material_painter-06c051cf51b278d7 --ignored --nocapture --test-threads 1 part_separation skew_ cage_paint_and_auto_fix bake_ surface_tiles_of new_projects a_question delete_ ray_tracing_memory --skip timing --skip bake_real` (signal: 11, SIGSEGV: invalid memory reference)
