@@ -106,7 +106,7 @@ pub fn apply(ctx: &egui::Context) {
     fonts.families.insert(heading_family(), heading);
     // Symbols (box lines, shapes, check marks, dice): Segoe UI Symbol, or
     // DejaVu Sans, which covers them on Linux.
-    let symbols = system_font(&index, &["seguisym.ttf", "DejaVuSans.ttf", "NotoSansSymbols2-Regular.ttf"]).map(|b| fonts.font_data.insert("symbols".into(), egui::FontData::from_owned(b).into())).is_some();
+    let symbols = system_font(&index, &["seguisym.ttf", "DejaVuSans.ttf", "NotoSansSymbols2-Regular.ttf", "Arial Unicode.ttf"]).map(|b| fonts.font_data.insert("symbols".into(), egui::FontData::from_owned(b).into())).is_some();
     for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace, heading_family()] {
         if let Some(list) = fonts.families.get_mut(&family) {
             if !list.iter().any(|f| f == "phosphor") {

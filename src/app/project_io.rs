@@ -355,6 +355,9 @@ pub(super) fn generator_from(v: &Value) -> Result<Generator, String> {
     })
 }
 
+/// Painted cage and skew, which can change without an undo step.
+pub(super) type BakePaint = (Option<std::sync::Arc<crate::bake::CagePaint>>, crate::skew::SkewMasks);
+
 impl PainterApp {
     fn tex_json(&self, w: &mut Writer, t: &Tex) -> Value {
         let format = FORMATS.iter().find(|&&x| x == t.format).map(|x| format!("{x:?}"));
@@ -445,6 +448,7 @@ impl PainterApp {
         let bytes = self.write_project(path)?;
         self.project_path = Some(path.to_path_buf());
         self.saved_serial = self.undo.state_serial();
+        self.saved_bake_paint = self.bake_paint();
         self.status = format!("Saved {} ({:.1} MB).", path.display(), bytes as f64 / 1048576.0);
         self.remember_recent(path);
         remove_autosave();
@@ -516,12 +520,15 @@ impl PainterApp {
             "edge_threshold": bs.edge_threshold, "edge_max_distance": bs.edge_max_distance,
             "edge_auto": bs.edge_auto, "hard_edge_angle": bs.hard_edge_angle,
             "match_by_name": bs.match_by_name,
+            "match_parts": bs.match_parts,
             "cage": bs.cage.as_ref().map(|p| p.display().to_string()),
             "average_normals": bs.average_normals,
+            "round_edges": bs.round_edges, "round_parts": bs.round_parts,
             "ignore_backfaces": bs.ignore_backfaces,
             "fill_misses": bs.fill_misses,
             // Rounded: three decimals are finer than a brush stroke.
             "cage_paint": bs.cage_paint.as_ref().map(|p| p.scales().iter().map(|s| (s * 1000.0).round() / 1000.0).collect::<Vec<_>>()),
+            "skew": crate::skew::to_json(&bs.skew, |data| w.blob(data)),
             "maps": bs.maps,
             "custom": bs.custom.iter().map(custom_map_json).collect::<Vec<_>>(),
         });
@@ -657,13 +664,19 @@ impl PainterApp {
         bs.edge_auto = b(bv, "edge_auto", bs.edge_auto);
         bs.hard_edge_angle = f(bv, "hard_edge_angle", bs.hard_edge_angle);
         bs.match_by_name = b(bv, "match_by_name", bs.match_by_name);
+        // Projects from before part separation keep the look they were painted on.
+        bs.match_parts = b(bv, "match_parts", bv.is_null());
         bs.cage = s(bv, "cage").map(PathBuf::from).filter(|p| p.is_file());
         bs.average_normals = b(bv, "average_normals", bs.average_normals);
+        // Projects from before rounded edges keep the look they were painted on.
+        bs.round_edges = f(bv, "round_edges", 0.0);
+        bs.round_parts = b(bv, "round_parts", true);
         bs.ignore_backfaces = b(bv, "ignore_backfaces", bs.ignore_backfaces);
         bs.fill_misses = b(bv, "fill_misses", bs.fill_misses);
         bs.cage_paint = bv["cage_paint"].as_array().map(|a| {
             std::sync::Arc::new(crate::bake::CagePaint::new(a.iter().map(|x| x.as_f64().unwrap_or(1.0) as f32).collect()))
         });
+        bs.skew = crate::skew::from_json(&bv["skew"], crate::skew::mesh_key(&mesh), |v| r.blob(v))?;
         // Projects from before map selection baked everything.
         bs.maps = bv["maps"].as_u64().map_or(crate::bake::ALL_MAPS, |m| m as u32);
         bs.custom = bv["custom"]
@@ -864,6 +877,7 @@ impl PainterApp {
 
         self.undo.clear();
         self.saved_serial = self.undo.state_serial();
+        self.saved_bake_paint = self.bake_paint();
         self.autosaved_serial = self.saved_serial;
         if is_autosave(path) {
             // Recovered work isn't saved anywhere yet; its file goes once opened.
@@ -881,7 +895,11 @@ impl PainterApp {
 
     /// Unsaved edits since the last save or open.
     pub(super) fn is_modified(&self) -> bool {
-        self.undo.state_serial() != self.saved_serial || self.engine.has_uncommitted_props()
+        self.undo.state_serial() != self.saved_serial || self.engine.has_uncommitted_props() || self.bake_paint() != self.saved_bake_paint
+    }
+
+    pub(super) fn bake_paint(&self) -> BakePaint {
+        (self.bake_settings.cage_paint.clone(), self.bake_settings.skew.clone())
     }
 
     pub(super) fn save_dialog(&self) -> Option<PathBuf> {
@@ -921,5 +939,65 @@ mod tests {
         // And the new format round-trips.
         let back = generator_from(&generator_json(&g)).unwrap();
         assert_eq!(back, g);
+    }
+
+    #[test]
+    #[ignore]
+    fn bake_rounding_survives_a_save() {
+        use eframe::{egui_wgpu, wgpu};
+        let mut setup = egui_wgpu::WgpuSetupCreateNew::without_display_handle();
+        setup.device_descriptor = std::sync::Arc::new(|adapter| wgpu::DeviceDescriptor {
+            label: Some("ui test device"),
+            required_limits: adapter.limits(),
+            ..Default::default()
+        });
+        let mut harness = egui_kittest::Harness::builder()
+            .with_accessibility_check(false)
+            .wgpu_setup(egui_wgpu::WgpuSetup::CreateNew(setup))
+            .build_eframe(|cc| PainterApp::new(cc).expect("app starts"));
+        harness.run_steps(2);
+        let ctx = harness.ctx.clone();
+        let app = harness.state_mut();
+        let path = std::env::temp_dir().join("material_painter_rounding_test.mpp");
+        (app.bake_settings.round_edges, app.bake_settings.round_parts) = (1.25, false);
+        app.save_project(&path).unwrap();
+        (app.bake_settings.round_edges, app.bake_settings.round_parts) = (0.0, true);
+        app.open_project(&path, &ctx).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!((app.bake_settings.round_edges, app.bake_settings.round_parts), (1.25, false));
+    }
+
+    #[test]
+    #[ignore]
+    fn new_projects_start_from_default_bake_settings() {
+        use eframe::{egui_wgpu, wgpu};
+        let mut setup = egui_wgpu::WgpuSetupCreateNew::without_display_handle();
+        setup.device_descriptor = std::sync::Arc::new(|adapter| wgpu::DeviceDescriptor {
+            label: Some("ui test device"),
+            required_limits: adapter.limits(),
+            ..Default::default()
+        });
+        let mut harness = egui_kittest::Harness::builder()
+            .with_accessibility_check(false)
+            .wgpu_setup(egui_wgpu::WgpuSetup::CreateNew(setup))
+            .build_eframe(|cc| PainterApp::new(cc).expect("app starts"));
+        harness.run_steps(2);
+        let ctx = harness.ctx.clone();
+        let app = harness.state_mut();
+        // A project from before rounded edges, with settings of its own.
+        let path = std::env::temp_dir().join("material_painter_defaults_test.mpp");
+        let s = &mut app.bake_settings;
+        (s.round_edges, s.round_parts, s.front, s.aa, s.maps) = (0.0, false, 0.3, 4, 1);
+        s.add_custom(crate::bake::CustomKind::ALL[0]);
+        app.save_project(&path).unwrap();
+        app.open_project(&path, &ctx).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!((app.bake_settings.round_edges, app.bake_settings.custom.len()), (0.0, 1));
+        app.test_new_project();
+        harness.run_steps(3);
+        let app = harness.state_mut();
+        let (s, d) = (&app.bake_settings, crate::bake::BakeSettings::default());
+        assert_eq!((s.round_edges, s.round_parts), (crate::bake::DEFAULT_ROUND_EDGES, true));
+        assert_eq!((s.front, s.aa, s.maps, s.custom.len()), (d.front, d.aa, d.maps, 0));
     }
 }

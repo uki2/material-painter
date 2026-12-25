@@ -347,7 +347,11 @@ pub fn tool_list() -> Vec<Value> {
                 "cage": {"type": "string", "description": "Path of a cage mesh (the low poly with pushed-out vertices, same topology); empty string for none"},
                 "front": {"type": "number", "description": "Ray start distance above the low poly (no cage); mesh is ~2 units across"},
                 "rear": {"type": "number", "description": "Ray reach below the low poly"},
+                "skew": {"type": "string", "enum": ["auto", "none"], "description": "High-poly bakes: 'auto' turns rays from the averaged direction to straight into flat faces (fading out near edges), so details there don't bake slanted; 'none' removes any skew paint"},
+                "rounded_edges": {"type": "number", "description": "Low-poly only: radius that rounds hard edges in the normal map, percent of the model size; 0 = off"},
+                "round_parts": {"type": "boolean", "description": "Rounded edges and curvature also blend separate parts, as one Blender object does; default true"},
                 "match_by_name": {"type": "boolean", "description": "Pair low- and high-poly parts by name (_low/_high suffixes ignored); default true"},
+                "match_parts": {"type": "boolean", "description": "Also separate loose parts of both meshes by shape and position, without names; default true"},
                 "antialiasing": {"type": "integer", "minimum": 1, "maximum": 8, "description": "Supersampling grid per texel (NxN)"},
                 "id_source": {"type": "string", "enum": ["parts", "materials", "vertex_colors"]},
                 "resolution": {"type": "integer", "enum": [512, 1024, 2048, 4096], "description": "Texture set resolution"}
@@ -442,7 +446,9 @@ pub fn tool_list() -> Vec<Value> {
                 "cage": {"type": "string", "description": "Cage mesh path; empty for none"},
                 "front": {"type": "number"},
                 "rear": {"type": "number"},
-                "match_by_name": {"type": "boolean"}
+                "skew": {"type": "string", "enum": ["auto", "none"], "description": "As in bake"},
+                "match_by_name": {"type": "boolean"},
+                "match_parts": {"type": "boolean"}
             }), &[]),
         ),
         tool(

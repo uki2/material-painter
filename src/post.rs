@@ -155,6 +155,11 @@ impl PostFx {
         }
     }
 
+    /// Frees the bloom textures, which are sized to the input.
+    pub fn release(&mut self) {
+        self.chain = None;
+    }
+
     fn ensure_chain(&mut self, device: &wgpu::Device, size: [u32; 2]) {
         if self.chain.as_ref().is_some_and(|c| c.size == size) {
             return;

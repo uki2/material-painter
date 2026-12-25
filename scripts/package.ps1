@@ -17,6 +17,8 @@ if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
 New-Item -ItemType Directory -Force $stage | Out-Null
 Copy-Item target/release/material_painter.exe (Join-Path $stage "MaterialPainter.exe")
 Copy-Item -Recurse assets (Join-Path $stage "assets")
+# Open Image Denoise (not in git); without it the preview is not denoised.
+if (Test-Path oidn) { Copy-Item -Recurse oidn (Join-Path $stage "oidn") }
 Copy-Item LICENSE, THIRD_PARTY_NOTICES.html, README.md $stage
 
 $zip = Join-Path $root "dist/MaterialPainter-$version-windows-x64.zip"

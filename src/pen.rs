@@ -3,12 +3,63 @@
 //! (a hook on the event loop, before winit handles them). The views treat a held barrel
 //! button like the middle mouse button: dragging pans.
 //!
+//! The same hook tells the numeric keypad from the other keys (see [`from_numpad`]).
+//!
 //! `MP_PEN_LOG=1` writes what the pen and the middle mouse button send to
 //! `material-painter-pen.log` in the temp folder, for tablet drivers that act up.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use eframe::egui::Key;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 static BARREL: AtomicBool = AtomicBool::new(false);
+/// A bit per key in [`PAD`]: its last press came from the numeric keypad.
+static NUMPAD: AtomicU32 = AtomicU32::new(0);
+
+/// The keys the keypad shares with the rest of the keyboard, each with its keypad and main
+/// keyboard scan codes. egui gives both the same `Key`, and Blender's views need them apart.
+const PAD: [(Key, u32, u32); 13] = [
+    (Key::Num0, 0x52, 0x0b),
+    (Key::Num1, 0x4f, 0x02),
+    (Key::Num2, 0x50, 0x03),
+    (Key::Num3, 0x51, 0x04),
+    (Key::Num4, 0x4b, 0x05),
+    (Key::Num5, 0x4c, 0x06),
+    (Key::Num6, 0x4d, 0x07),
+    (Key::Num7, 0x47, 0x08),
+    (Key::Num8, 0x48, 0x09),
+    (Key::Num9, 0x49, 0x0a),
+    (Key::Period, 0x53, 0x34),
+    (Key::Plus, 0x4e, 0x0d),
+    (Key::Minus, 0x4a, 0x0c),
+];
+
+/// The last press of this key came from the numeric keypad (always false off Windows).
+pub fn from_numpad(key: Key) -> bool {
+    PAD.iter().position(|k| k.0 == key).is_some_and(|k| NUMPAD.load(Ordering::Relaxed) & (1 << k) != 0)
+}
+
+/// Notes a key press by its scan code. The keypad's codes are not "extended"; the arrows,
+/// Home and the rest that share them are.
+fn note_key(scan: u32, extended: bool) {
+    if extended {
+        return;
+    }
+    for (k, (_, pad, main)) in PAD.iter().enumerate() {
+        if scan == *pad {
+            NUMPAD.fetch_or(1 << k, Ordering::Relaxed);
+        } else if scan == *main {
+            NUMPAD.fetch_and(!(1 << k), Ordering::Relaxed);
+        }
+    }
+}
+
+/// Presses a key as the keypad or the main keyboard would (offscreen tests).
+#[cfg(test)]
+pub fn test_note_key(key: Key, numpad: bool) {
+    if let Some((_, pad, main)) = PAD.iter().find(|k| k.0 == key) {
+        note_key(if numpad { *pad } else { *main }, false);
+    }
+}
 
 /// The pen's barrel (side) button is held.
 pub fn barrel_down() -> bool {
@@ -36,12 +87,12 @@ pub fn install(options: &mut eframe::NativeOptions) {
 
 #[cfg(windows)]
 mod win {
-    use super::BARREL;
+    use super::{BARREL, note_key};
     use std::io::Write;
     use std::sync::atomic::Ordering;
     use windows_sys::Win32::UI::Input::Pointer::{GetPointerPenInfo, GetPointerType, POINTER_PEN_INFO};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        MSG, PEN_FLAG_BARREL, PT_PEN, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_POINTERDOWN, WM_POINTERUP, WM_POINTERUPDATE,
+        MSG, PEN_FLAG_BARREL, PT_PEN, WM_KEYDOWN, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_POINTERDOWN, WM_POINTERUP, WM_POINTERUPDATE, WM_SYSKEYDOWN,
     };
 
     pub struct Log {
@@ -58,6 +109,7 @@ mod win {
 
     pub fn message(msg: &MSG, log: Option<&mut Log>) {
         match msg.message {
+            WM_KEYDOWN | WM_SYSKEYDOWN => note_key((msg.lParam >> 16) as u32 & 0xff, msg.lParam & (1 << 24) != 0),
             WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP => {
                 let id = (msg.wParam & 0xffff) as u32;
                 let mut kind = 0;
