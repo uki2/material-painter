@@ -14,6 +14,7 @@ struct RtU {
     bg: vec4<f32>,       // background color (linear), background intensity
     sun: vec4<f32>,      // direction toward the key light, intensity
     sun_c: vec4<f32>,    // key light color (linear), on (1) / off (0)
+    batch: vec4<f32>,    // samples in this dispatch, write the denoiser's guides (1)
 };
 
 @group(0) @binding(0) var<uniform> u: RtU;
@@ -42,6 +43,13 @@ struct RtU {
 const PI: f32 = 3.14159265;
 const NONE: u32 = 0xffffffffu;
 const MISS: f32 = 3.0e38;
+
+// Sums of the denoiser's guides, two entries per pixel: albedo and world
+// normal of what each path first shows (through near-mirrors, what they reflect).
+@group(0) @binding(20) var<storage, read_write> aux: array<vec4<f32>>;
+
+var<private> guide_albedo: vec3<f32>;
+var<private> guide_normal: vec3<f32>;
 
 // ---------------------------------------------------------------- random
 
@@ -358,6 +366,11 @@ fn trace(o_in: vec3<f32>, d_in: vec3<f32>) -> vec3<f32> {
     var bsdf_pdf = 0.0;
     // See-through surfaces passed so far (each one doesn't count as a bounce).
     var passed = 0;
+    // Whether the guides are recorded, and the tint of the mirrors before them.
+    var guided = false;
+    var tint = vec3<f32>(1.0);
+    guide_albedo = vec3<f32>(0.0);
+    guide_normal = vec3<f32>(0.0);
 
     for (var bounce = 0; bounce <= max_bounces; bounce++) {
         let h = intersect(o, d, 1e30, false);
@@ -369,6 +382,13 @@ fn trace(o_in: vec3<f32>, d_in: vec3<f32>) -> vec3<f32> {
             }
         }
         if (h.tri == NONE && tg == MISS) {
+            if (!guided) {
+                var sky = background(d);
+                if (bounce > 0) {
+                    sky = env(d, 0.0);
+                }
+                guide_albedo = tint * clamp(sky, vec3<f32>(0.0), vec3<f32>(1.0));
+            }
             if (bounce == 0) {
                 radiance += background(d);
             } else {
@@ -405,6 +425,15 @@ fn trace(o_in: vec3<f32>, d_in: vec3<f32>) -> vec3<f32> {
         // Emissive surfaces light what they're seen from (and, through
         // bounces, everything near them).
         radiance += throughput * s.m.emission;
+        if (!guided) {
+            if (s.m.metal > 0.5 && s.m.rough < 0.1 && bounce < 3) {
+                tint *= s.m.albedo;
+            } else {
+                guided = true;
+                guide_albedo = tint * clamp(s.m.albedo + s.m.emission, vec3<f32>(0.0), vec3<f32>(1.0));
+                guide_normal = s.n;
+            }
+        }
         let v = -d;
         let origin = s.p + s.ng * 1e-3;
 
@@ -487,26 +516,41 @@ fn cs_trace(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (gid.x >= size.x || gid.y >= size.y) {
         return;
     }
-    let sample = u32(u.frame.z);
-    rng = (gid.y * size.x + gid.x) * 9781u + sample * 6271u + 1u;
-    next_u();
-
-    let px = vec2<f32>(gid.xy) + rand2();
-    let ndc = vec2<f32>(px.x / f32(size.x) * 2.0 - 1.0, 1.0 - px.y / f32(size.y) * 2.0);
-    let far = u.inv_view_proj * vec4<f32>(ndc, 1.0, 1.0);
-    let d = normalize(far.xyz / far.w - u.cam_pos.xyz);
-    var c = trace(u.cam_pos.xyz, d);
-    // Clamp fireflies from rare caustic paths.
-    let lum = dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
-    if (lum > 20.0) {
-        c *= 20.0 / lum;
-    }
-
+    let first = u32(u.frame.z);
     let idx = gid.y * size.x + gid.x;
-    var acc = vec4<f32>(c, 1.0);
-    if (sample > 0u) {
-        acc += accum[idx];
+    var sum = vec4<f32>(0.0);
+    var albedo = vec3<f32>(0.0);
+    var normal = vec3<f32>(0.0);
+    for (var sample = first; sample < first + u32(u.batch.x); sample++) {
+        rng = idx * 9781u + sample * 6271u + 1u;
+        next_u();
+
+        let px = vec2<f32>(gid.xy) + rand2();
+        let ndc = vec2<f32>(px.x / f32(size.x) * 2.0 - 1.0, 1.0 - px.y / f32(size.y) * 2.0);
+        let far = u.inv_view_proj * vec4<f32>(ndc, 1.0, 1.0);
+        let d = normalize(far.xyz / far.w - u.cam_pos.xyz);
+        var c = trace(u.cam_pos.xyz, d);
+        // Clamp fireflies from rare caustic paths.
+        let lum = dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+        if (lum > 20.0) {
+            c *= 20.0 / lum;
+        }
+        sum += vec4<f32>(c, 1.0);
+        albedo += guide_albedo;
+        normal += guide_normal;
     }
-    accum[idx] = acc;
-    textureStore(out_tex, vec2<i32>(gid.xy), vec4<f32>(acc.rgb / acc.w, 1.0));
+
+    if (first > 0u) {
+        sum += accum[idx];
+    }
+    accum[idx] = sum;
+    if (u.batch.y > 0.5) {
+        if (first > 0u) {
+            albedo += aux[idx * 2u].xyz;
+            normal += aux[idx * 2u + 1u].xyz;
+        }
+        aux[idx * 2u] = vec4<f32>(albedo, 0.0);
+        aux[idx * 2u + 1u] = vec4<f32>(normal, 0.0);
+    }
+    textureStore(out_tex, vec2<i32>(gid.xy), vec4<f32>(sum.rgb / sum.w, 1.0));
 }

@@ -68,6 +68,7 @@ fn code_fingerprint() -> u64 {
             include_str!("bake.rs"),
             include_str!("bvh.rs"),
             include_str!("cage.rs"),
+            include_str!("parts.rs"),
             include_str!("mesh.rs"),
             include_str!("import.rs"),
             include_str!("shaders/bake.wgsl"),
