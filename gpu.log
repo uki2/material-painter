@@ -1,0 +1,34 @@
+[1m[92m    Updating[0m crates.io index
+[1m[92m   Compiling[0m material_painter v0.1.8 (/home/runner/work/material-painter/material-painter)
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 2m 52s
+[1m[92m     Running[0m unittests src/main.rs (target/release/build/material_painter/06c051cf51b278d7/out/material_painter-06c051cf51b278d7)
+
+running 4 tests
+test bake::tests::bake_averaged_normals_close_hard_edges ...   0.000% missed, 0.762% filled from the nearest surface
+  0.000% missed, 0.000% filled from the nearest surface
+  high-poly normals across hard edges agree: 0.539 along face normals, 1.000 averaged
+ok
+test preview_test::skew_auto_bolts_near_edges ...   skew_bolts_high (high poly): 732 tris, 6 parts, 252 feature edges, 2.24s GPU, 0.000% missed
+  skew_bolts_high (high poly): 732 tris, 6 parts, 252 feature edges, 2.17s GPU, 0.000% missed
+  skew_bolts_high (high poly): 732 tris, 6 parts, 252 feature edges, 2.17s GPU, 0.000% missed
+  face over 15 degrees off: averaged 2.93 %, auto 0.00 %
+  at the bolts: averaged 48.26 %, auto 0.00 %
+ok
+test preview_test::skew_brush_paints_and_saves ...   skew brush: most skewed texel 255
+  skew brush: most skewed texel after Shift+drag 6
+ok
+test preview_test::skew_straightens_a_cylinder_near_an_edge ...   skew_high (high poly): 156 tris, 2 parts, 60 feature edges, 2.16s GPU, 0.000% missed
+  averaged: cylinder centre 6.29 texels from where it stands (162 texels of its top)
+  skew_high (high poly): 156 tris, 2 parts, 60 feature edges, 2.15s GPU, 0.000% missed
+  full: cylinder centre 0.04 texels from where it stands (204 texels of its top)
+  skew_high (high poly): 156 tris, 2 parts, 60 feature edges, 2.15s GPU, 0.000% missed
+  auto: cylinder centre 0.04 texels from where it stands (204 texels of its top)
+  skew_high (high poly): 156 tris, 2 parts, 60 feature edges, 2.14s GPU, 0.000% missed
+  skew_high (high poly): 156 tris, 2 parts, 60 feature edges, 2.16s GPU, 0.000% missed
+  cage_full: cylinder centre 0.04 texels from where it stands (204 texels of its top)
+  skew_high (high poly): 156 tris, 2 parts, 60 feature edges, 2.13s GPU, 0.000% missed
+  cage: cylinder centre 6.29 texels from where it stands (162 texels of its top)
+ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 186 filtered out; finished in 577.01s
+
