@@ -1,0 +1,51 @@
+[1m[92m    Updating[0m crates.io index
+[1m[92m   Compiling[0m material_painter v0.1.8 (/home/runner/work/material-painter/material-painter)
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 2m 44s
+[1m[92m     Running[0m unittests src/main.rs (target/release/build/material_painter/06c051cf51b278d7/out/material_painter-06c051cf51b278d7)
+
+running 13 tests
+test app::project_io::tests::bake_rounding_survives_a_save ... ok
+test app::project_io::tests::new_projects_start_from_default_bake_settings ... ok
+test bake::surface::tests::surface_tiles_of_any_size_bake_the_same ... ok
+test bake::tests::bake_rounds_hard_edges ...   Hard Box (low poly): 12 tris, 1 parts, 12 feature edges, 1.13s GPU, 0.000% missed
+  Hard Box (low poly): 12 tris, 1 parts, 12 feature edges, 1.13s GPU, 0.000% missed
+  Sphere (low poly): 9216 tris, 1 parts, 0 feature edges, 2.56s GPU, 0.000% missed
+ok
+test preview_test::a_question_takes_the_command_keys ... ok
+test preview_test::cage_paint_and_auto_fix ...   cage: 24.7% missed before the fix
+  cage: 0.0% missed after Auto-fix, multipliers Some((1.0, 4.3124995))
+  cage brush: most raised multiplier 8.00
+  cage brush: most raised multiplier after Shift+drag 1.04
+ok
+test preview_test::delete_key_removes_the_selected_mask_or_layer ... ok
+test preview_test::delete_takes_path_points_before_the_layer ... ok
+test preview_test::part_separation_keeps_neighbours_off_each_other ...   parts_arm_on_cup (high poly): 24 tris, 2 parts, 24 feature edges, 1.90s GPU, 0.000% missed
+  parts_arm_on_cup (high poly): 24 tris, 2 parts, 24 feature edges, 1.98s GPU, 0.000% missed
+  texels printed by the neighbour: 10565 without separation, 0 with it
+ok
+test preview_test::ray_tracing_memory_is_freed_once_it_stays_off ...   denoiser: Err("libOpenImageDenoise.so.2 is missing from the oidn folder.")
+ok
+test preview_test::skew_auto_bolts_near_edges ...   skew_bolts_high (high poly): 732 tris, 6 parts, 252 feature edges, 1.65s GPU, 0.000% missed
+  skew_bolts_high (high poly): 732 tris, 6 parts, 252 feature edges, 1.63s GPU, 0.000% missed
+  skew_bolts_high (high poly): 732 tris, 6 parts, 252 feature edges, 1.57s GPU, 0.000% missed
+  face over 15 degrees off: averaged 2.93 %, auto 0.00 %
+  at the bolts: averaged 48.26 %, auto 0.00 %
+ok
+test preview_test::skew_brush_paints_and_saves ...   skew brush: most skewed texel 255
+  skew brush: most skewed texel after Shift+drag 6
+ok
+test preview_test::skew_straightens_a_cylinder_near_an_edge ...   skew_high (high poly): 156 tris, 2 parts, 60 feature edges, 1.72s GPU, 0.000% missed
+  averaged: cylinder centre 6.29 texels from where it stands (162 texels of its top)
+  skew_high (high poly): 156 tris, 2 parts, 60 feature edges, 1.68s GPU, 0.000% missed
+  full: cylinder centre 0.04 texels from where it stands (204 texels of its top)
+  skew_high (high poly): 156 tris, 2 parts, 60 feature edges, 1.64s GPU, 0.000% missed
+  auto: cylinder centre 0.04 texels from where it stands (204 texels of its top)
+  skew_high (high poly): 156 tris, 2 parts, 60 feature edges, 1.67s GPU, 0.000% missed
+  skew_high (high poly): 156 tris, 2 parts, 60 feature edges, 1.63s GPU, 0.000% missed
+  cage_full: cylinder centre 0.04 texels from where it stands (204 texels of its top)
+  skew_high (high poly): 156 tris, 2 parts, 60 feature edges, 1.65s GPU, 0.000% missed
+  cage: cylinder centre 6.29 texels from where it stands (162 texels of its top)
+ok
+
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 195 filtered out; finished in 988.90s
+
