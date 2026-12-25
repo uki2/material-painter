@@ -1,0 +1,33 @@
+[1m[92m    Updating[0m crates.io index
+[1m[92m   Compiling[0m material_painter v0.1.8 (D:\a\material-painter\material-painter)
+[1m[91merror[0m[1m[97m: unused imports: `Engine` and `MAPS`[0m
+  [1m[96m--> [0msrc\bake_edges_test.rs:10:21
+   [1m[96m|[0m
+[1m[96m10[0m [1m[96m|[0m use crate::engine::{Engine, MAPS};
+   [1m[96m|[0m                     [1m[91m^^^^^^[0m  [1m[91m^^^^[0m
+   [1m[96m|[0m
+   [1m[96m= [0m[1m[97mnote[0m: `-D unused-imports` implied by `-D warnings`
+   [1m[96m= [0m[1m[97mhelp[0m: to override `-D warnings` add `#[allow(unused_imports)]`
+
+[1m[91merror[0m[1m[97m: unused imports: `OrbitCam`, `ViewMode`, `ViewRenderer`, and `ViewSettings`[0m
+  [1m[96m--> [0msrc\bake_edges_test.rs:13:23
+   [1m[96m|[0m
+[1m[96m13[0m [1m[96m|[0m use crate::viewport::{OrbitCam, ViewMode, ViewRenderer, ViewSettings};
+   [1m[96m|[0m                       [1m[91m^^^^^^^^[0m  [1m[91m^^^^^^^^[0m  [1m[91m^^^^^^^^^^^^[0m  [1m[91m^^^^^^^^^^^^[0m
+
+[1m[91merror[0m[1m[97m: unused import: `eframe::wgpu`[0m
+  [1m[96m--> [0msrc\bake_edges_test.rs:14:5
+   [1m[96m|[0m
+[1m[96m14[0m [1m[96m|[0m use eframe::wgpu;
+   [1m[96m|[0m     [1m[91m^^^^^^^^^^^^[0m
+
+[1m[91merror[0m[1m[97m: unused variable: `width`[0m
+   [1m[96m--> [0msrc\bake_edges_test.rs:249:9
+    [1m[96m|[0m
+[1m[96m249[0m [1m[96m|[0m     for width in [0.0, 2.0] {
+    [1m[96m|[0m         [1m[91m^^^^^[0m [1m[91mhelp: if this is intentional, prefix it with an underscore: `_width`[0m
+    [1m[96m|[0m
+    [1m[96m= [0m[1m[97mnote[0m: `-D unused-variables` implied by `-D warnings`
+    [1m[96m= [0m[1m[97mhelp[0m: to override `-D warnings` add `#[allow(unused_variables)]`
+
+[1m[91merror[0m: could not compile `material_painter` (bin "material_painter" test) due to 4 previous errors
