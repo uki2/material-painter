@@ -1,0 +1,60 @@
+# Builds and tests a work-in-progress branch (cloud/**). Logs, test pictures and
+# the Windows program are pushed to the branch results/<name>/<system>.
+name: Cloud
+
+on:
+  push:
+    branches: ["cloud/**"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+        with: { persist-credentials: false }
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with: { shared-key: cloud, cache-on-failure: true }
+      - name: Build and unit tests
+        id: work
+        shell: bash
+        run: |
+          mkdir -p out; set -o pipefail; rc=0
+          RUSTFLAGS="-D warnings" cargo test --locked --bin material_painter 2>&1 | tee out/unit.log || rc=1
+          RUSTFLAGS="-D warnings" cargo build --locked --release 2>&1 | tee out/release.log || rc=1
+          cp target/release/MaterialPainter.exe target/release/material_painter.exe out/ 2>/dev/null || true
+          echo "$rc" > out/exit.txt
+      - name: Publish results
+        if: always()
+        shell: bash
+        env: { TOKEN: "${{ github.token }}" }
+        run: bash cloud/publish.sh windows
+  gpu:
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+        with: { persist-credentials: false }
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with: { shared-key: cloud, cache-on-failure: true }
+      - name: GPU tests (Metal)
+        shell: bash
+        run: |
+          mkdir -p out; set -o pipefail; rc=0
+          cargo test --locked --bin material_painter -- --ignored --nocapture --test-threads 1 $(cat cloud/gpu-tests.txt) 2>&1 | tee out/gpu.log || rc=1
+          echo "$rc" > out/exit.txt
+          for d in target/*_test target/*test*; do [ -d "$d" ] && mkdir -p out/pictures && cp -R "$d" out/pictures/ || true; done
+      - name: Publish results
+        if: always()
+        shell: bash
+        env: { TOKEN: "${{ github.token }}" }
+        run: bash cloud/publish.sh gpu
