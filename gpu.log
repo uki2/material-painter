@@ -1,0 +1,24 @@
+[1m[92m    Updating[0m crates.io index
+[1m[92m   Compiling[0m material_painter v0.1.8 (/home/runner/work/material-painter/material-painter)
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 2m 17s
+[1m[92m     Running[0m unittests src/main.rs (target/release/build/material_painter/06c051cf51b278d7/out/material_painter-06c051cf51b278d7)
+
+running 2 tests
+test preview_test::hidden_tmp_hash ...   Material Ball (low poly): 29872 tris, 7 parts, 0 feature edges, 2.09s GPU, 0.000% missed
+HASH low map 0: 8260bb6f8a52f6c2
+HASH low map 1: d32919c8b6105938
+HASH low map 2: 9d836df238514751
+HASH low map 3: e5713eb524caffc6
+HASH low map 4: 40297ff2e7a9ebb7
+  hidden_hash_high (high poly): 12 tris, 2 parts, 8 feature edges, 0.24s GPU, 0.000% missed
+HASH high map 0: 2591d228d9c13f58
+HASH high map 1: 4afdc7650e420c7b
+HASH high map 2: 6ffd260338939186
+HASH high map 3: 37c26fc8a58b3a4c
+HASH high map 4: a91b4a510f8167b3
+ok
+test preview_test::live_bake_preview ...   full bake after 4 frames
+[1m[91merror[0m: test failed, to rerun pass `--bin material_painter`
+
+Caused by:
+  process didn't exit successfully: `/home/runner/work/material-painter/material-painter/target/release/build/material_painter/06c051cf51b278d7/out/material_painter-06c051cf51b278d7 --ignored --nocapture --test-threads 1 hidden_tmp_hash live_bake_preview` (signal: 11, SIGSEGV: invalid memory reference)
