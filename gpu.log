@@ -1,0 +1,19 @@
+[1m[92m    Updating[0m crates.io index
+[1m[92m   Compiling[0m material_painter v0.1.8 (/home/runner/work/material-painter/material-painter)
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 3m 06s
+[1m[92m     Running[0m unittests src/main.rs (target/release/build/material_painter/06c051cf51b278d7/out/material_painter-06c051cf51b278d7)
+
+running 8 tests
+test app::project_io::tests::bake_rounding_survives_a_save ... ok
+test app::project_io::tests::new_projects_start_from_default_bake_settings ... ok
+test bake::surface::tests::surface_tile_times ... a software GPU: its times say nothing, skipped
+ok
+test bake::surface::tests::surface_tiles_of_any_size_bake_the_same ... ok
+test preview_test::a_question_takes_the_command_keys ... ok
+test preview_test::delete_key_removes_the_selected_mask_or_layer ... ok
+test preview_test::delete_takes_path_points_before_the_layer ... ok
+test preview_test::ray_tracing_memory_is_freed_once_it_stays_off ...   denoiser: Err("libOpenImageDenoise.so.2 is missing from the oidn folder.")
+ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 179 filtered out; finished in 437.20s
+
