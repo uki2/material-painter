@@ -893,6 +893,71 @@ pub fn export(s: &Snapshot, template: &Template, settings: &Settings) -> Result<
         return Err("Bake mesh maps first.".into());
     }
     std::fs::create_dir_all(&settings.folder).map_err(|e| format!("Cannot create folder: {e}"))?;
+    // Emission maps of a texture set that emits nothing are left out, and
+    // specular level maps of one that keeps the default.
+    let maps: Vec<&OutputMap> = template.maps.iter().filter(|m| !m.left_out(s)).collect();
+    render(s, &maps, settings, |img, map| {
+        let path = settings.folder.join(settings.file_name(map));
+        write(img, map, settings, &path).map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
+        Ok(path)
+    })
+}
+
+/// One texture set's maps as PNG files in memory, packed as glTF wants them.
+pub struct PbrImages {
+    /// With opacity in alpha when `see_through`.
+    pub base_color: Vec<u8>,
+    /// Occlusion, roughness, metallic.
+    pub orm: Vec<u8>,
+    /// OpenGL (Y+).
+    pub normal: Vec<u8>,
+    /// `None` where nothing emits.
+    pub emissive: Option<Vec<u8>>,
+    pub see_through: bool,
+    /// `orm` has baked occlusion in red.
+    pub occlusion: bool,
+}
+
+/// The maps a GLB embeds: always 8-bit PNG; size, padding and normals follow `settings`.
+pub fn pbr_images(s: &Snapshot, settings: &Settings) -> Result<PbrImages, String> {
+    // Alpha outside the islands would show as holes along the seams.
+    let padding = if settings.padding == Padding::Transparent { Padding::Infinite } else { settings.padding };
+    let settings = Settings { format: Format::Png, depth: Depth::U8, padding, ..settings.clone() };
+    let base = OutputMap::rgb_opacity("baseColor", Source::BaseColor);
+    let orm = [Chan::of(Source::Mesh(0), 0), Chan::of(Source::Roughness, 0), Chan::of(Source::Metallic, 0), C1];
+    let orm = OutputMap::packed("occlusionRoughnessMetallic", Layout::Rgb, orm);
+    let normal = OutputMap::rgb("normal", Source::NormalGl);
+    let emissive = OutputMap::rgb("emissive", Source::Emission);
+    let mut maps = vec![&base, &orm, &normal];
+    if s.emissive {
+        maps.push(&emissive);
+    }
+    let mut files = render(s, &maps, &settings, |img, map| {
+        let mut png = std::io::Cursor::new(Vec::new());
+        let img = image::DynamicImage::ImageRgba32F(img.clone());
+        let img: image::DynamicImage = if map.layout == Layout::Rgba { img.into_rgba8().into() } else { img.into_rgb8().into() };
+        img.write_to(&mut png, image::ImageFormat::Png).map_err(|e| format!("Couldn't encode {}: {e}", map.name))?;
+        Ok(png.into_inner())
+    })?
+    .into_iter();
+    let mut next = || files.next().ok_or("a map is missing");
+    Ok(PbrImages {
+        base_color: next()?,
+        orm: next()?,
+        normal: next()?,
+        emissive: if s.emissive { Some(next()?) } else { None },
+        see_through: !s.opaque,
+        occlusion: s.has_bake,
+    })
+}
+
+/// Evaluates `maps` with padding at the output size and hands each to `out`, in parallel.
+fn render<T: Send>(
+    s: &Snapshot,
+    maps: &[&OutputMap],
+    settings: &Settings,
+    out: impl Fn(&ImageBuffer<Rgba<f32>, Vec<f32>>, &OutputMap) -> Result<T, String> + Sync,
+) -> Result<Vec<T>, String> {
     let res = s.res;
     let n = (res * res) as usize;
     let padding = match settings.padding {
@@ -903,13 +968,10 @@ pub fn export(s: &Snapshot, template: &Template, settings: &Settings) -> Result<
     let cover = padding.map(|_| coverage(&s.uvs, s.tris.clone(), res));
     let nearest = padding.zip(cover.as_ref()).map(|(limit, c)| nearest_covered(c, res, limit));
 
-    // Emission maps of a texture set that emits nothing are left out, and
-    // specular level maps of one that keeps the default.
-    let maps: Vec<&OutputMap> = template.maps.iter().filter(|m| !m.left_out(s)).collect();
     // Evaluate every needed source once, then build the maps in parallel.
     let linear = settings.format == Format::Exr;
     let mut sources = Sources { s, settings, linear, cache: HashMap::new() };
-    for m in &maps {
+    for m in maps {
         for c in &m.chans[..m.layout.channels()] {
             sources.get(c.src);
         }
@@ -962,9 +1024,7 @@ pub fn export(s: &Snapshot, template: &Template, settings: &Settings) -> Result<
                     }
                 }
             }
-            let path = settings.folder.join(settings.file_name(map));
-            write(&img, map, settings, &path).map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
-            Ok(path)
+            out(&img, map)
         })
         .collect()
 }

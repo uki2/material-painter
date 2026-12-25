@@ -22,6 +22,8 @@ pub(super) struct ExportDialog {
     pub mesh_name: String,
     job: Option<mpsc::Receiver<Result<Vec<PathBuf>, String>>>,
     pub result: Option<Result<String, String>>,
+    /// Where the last export went.
+    folder: PathBuf,
 }
 
 const FILE: &str = "export_templates.json";
@@ -39,7 +41,7 @@ impl ExportDialog {
         let custom = load_custom();
         let mut templates = export::builtin_templates();
         templates.extend(custom.iter().cloned());
-        ExportDialog { open: false, templates, saved_custom: custom, mesh_name, job: None, result: None }
+        ExportDialog { open: false, templates, saved_custom: custom, mesh_name, job: None, result: None, folder: PathBuf::new() }
     }
 
     pub fn find(&self, name: &str) -> Option<usize> {
@@ -251,19 +253,52 @@ impl PainterApp {
     fn start_export(&mut self, template: Template, ctx: &egui::Context) {
         let settings = self.export_settings();
         let jobs = self.export_snapshots(&settings);
+        self.run_export(settings.folder, ctx, move || {
+            let mut files = Vec::new();
+            for (snapshot, settings) in &jobs {
+                files.extend(export::export(snapshot, &template, settings)?);
+            }
+            Ok(files)
+        });
+    }
+
+    fn run_export(&mut self, folder: PathBuf, ctx: &egui::Context, work: impl FnOnce() -> Result<Vec<PathBuf>, String> + Send + 'static) {
         let (tx, rx) = mpsc::channel();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let mut files = Vec::new();
-            let result = jobs.iter().try_for_each(|(snapshot, settings)| {
-                files.extend(export::export(snapshot, &template, settings)?);
-                Ok::<_, String>(())
-            });
-            let _ = tx.send(result.map(|_| files));
+            let _ = tx.send(work());
             ctx.request_repaint();
         });
         self.export.job = Some(rx);
         self.export.result = None;
+        self.export.folder = folder;
+    }
+
+    pub(super) fn export_busy(&self) -> bool {
+        self.export.job.is_some()
+    }
+
+    /// Asks for a file, then saves the model with its textures in it as GLB.
+    pub(super) fn export_glb(&mut self, ctx: &egui::Context) {
+        let settings = self.export_settings();
+        let mut dialog = rfd::FileDialog::new().add_filter("GLB", &["glb"]).set_file_name(format!("{}.glb", self.export.mesh_name));
+        if settings.folder.is_dir() {
+            dialog = dialog.set_directory(&settings.folder);
+        }
+        if let Some(path) = dialog.save_file() {
+            self.start_glb(path, ctx);
+        }
+    }
+
+    pub(super) fn start_glb(&mut self, path: PathBuf, ctx: &egui::Context) {
+        let jobs = self.export_snapshots(&self.export_settings());
+        let mesh = self.mesh.clone();
+        self.status = "Writing the model and its textures…".into();
+        self.run_export(path.parent().map(PathBuf::from).unwrap_or_default(), ctx, move || {
+            let images = jobs.iter().map(|(snapshot, settings)| export::pbr_images(snapshot, settings)).collect::<Result<Vec<_>, _>>()?;
+            crate::glb::write(&path, &mesh, &images)?;
+            Ok(vec![path])
+        });
     }
 
     /// Exports synchronously (agents wait for the files).
@@ -275,17 +310,33 @@ impl PainterApp {
         Ok(files)
     }
 
+    /// Exports a GLB once mesh maps are baked (offscreen tests); true when it is written.
+    #[cfg(test)]
+    pub(crate) fn test_export_glb(&mut self, path: &std::path::Path, ctx: &egui::Context) -> bool {
+        if let Some(result) = &self.export.result {
+            result.as_ref().expect("the GLB is written");
+            return true;
+        }
+        if self.engine.has_bake && !self.export_busy() {
+            self.start_glb(path.to_path_buf(), ctx);
+        }
+        false
+    }
+
     fn poll_export(&mut self) {
         let Some(rx) = &self.export.job else { return };
         let Ok(result) = rx.try_recv() else { return };
         self.export.job = None;
         self.export.result = Some(result.map(|files| {
             if self.prefs.export_open_folder {
-                open_in_file_browser(std::path::Path::new(&self.prefs.export_folder));
+                open_in_file_browser(&self.export.folder);
             }
-            format!("Wrote {} files to {}", files.len(), self.prefs.export_folder)
+            match files.as_slice() {
+                [file] => format!("Wrote {}", file.display()),
+                _ => format!("Wrote {} files to {}", files.len(), self.export.folder.display()),
+            }
         }));
-        if let Some(Ok(msg)) = &self.export.result {
+        if let Some(Ok(msg) | Err(msg)) = &self.export.result {
             self.status = msg.clone();
         }
     }
@@ -398,7 +449,7 @@ impl PainterApp {
                             Some(Ok(msg)) => {
                                 ui.label(egui::RichText::new(msg).color(Color32::from_rgb(120, 200, 120)));
                                 if ui.button("Open folder").clicked() {
-                                    open_in_file_browser(std::path::Path::new(&self.prefs.export_folder));
+                                    open_in_file_browser(&self.export.folder);
                                 }
                             }
                             Some(Err(e)) => {

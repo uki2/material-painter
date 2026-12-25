@@ -333,6 +333,29 @@ pub(super) fn unique_stem(lib: &Library, base: &str) -> String {
     stem
 }
 
+#[cfg(test)]
+impl GraphStore {
+    pub(super) fn test_state(&self) -> (usize, usize, bool) {
+        let e = &self.editor;
+        let nodes = e.doc.and_then(|d| self.doc(d)).map_or(0, |d| d.graph.nodes.len());
+        (nodes, e.multi.len(), e.menu.is_some())
+    }
+}
+
+/// The stroke `cut` crosses the link drawn from `a` to `b` (the curve the canvas draws).
+fn crosses(cut: &[Pos2], a: Pos2, b: Pos2, zoom: f32) -> bool {
+    let dx = ((b.x - a.x).abs() * 0.5).max(40.0 * zoom);
+    let pts = [a, a + vec2(dx, 0.0), b - vec2(dx, 0.0), b];
+    let curve = egui::epaint::CubicBezierShape::from_points_stroke(pts, false, Color32::TRANSPARENT, Stroke::NONE);
+    let side = |p: Pos2, q: Pos2, r: Pos2| (q - p).x * (r - p).y - (q - p).y * (r - p).x;
+    let mut last = a;
+    (1..=32).any(|k| {
+        let (p, q) = (last, curve.sample(k as f32 / 32.0));
+        last = q;
+        cut.windows(2).any(|s| side(p, q, s[0]) * side(p, q, s[1]) < 0.0 && side(s[0], s[1], p) * side(s[0], s[1], q) <= 0.0)
+    })
+}
+
 /// Draws the add-node menu if open; returns the node definition picked.
 fn add_menu(ui: &egui::Ui, lib: &Library, e: &mut GraphEditor, shading: bool) -> Option<String> {
     let menu = e.menu.as_mut()?;
@@ -1050,15 +1073,20 @@ impl PainterApp {
         let typing = ui.ctx().egui_wants_keyboard_input();
         let over = ui.rect_contains_pointer(rect);
 
-        // Pan with the middle or right button, zoom with the wheel about the cursor.
+        // Pan with the middle (or, in the app's controls, right) button, zoom about the cursor.
+        let controls = self.prefs.controls;
+        let blender = controls == super::controls::Controls::Blender;
+        let mods = ui.input(|i| i.modifiers);
         let e = &mut self.graphs.editor;
-        if bg.dragged_by(egui::PointerButton::Middle) || bg.dragged_by(egui::PointerButton::Secondary) {
+        let zooming = blender && bg.dragged_by(egui::PointerButton::Middle) && mods.ctrl;
+        if (bg.dragged_by(egui::PointerButton::Middle) && !zooming) || (!blender && bg.dragged_by(egui::PointerButton::Secondary)) {
             e.pan += bg.drag_delta();
         }
-        if let Some(p) = bg.hover_pos() {
-            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
-            if scroll != 0.0 {
-                let f = (scroll * 0.0015).exp();
+        // A Ctrl+MMB zoom holds the point it started on.
+        let about = if zooming { ui.input(|i| i.pointer.press_origin()) } else { bg.hover_pos() };
+        if let Some(p) = about {
+            let f = super::controls::graph_zoom(ui, controls, if zooming { bg.drag_delta().y } else { 0.0 });
+            if f != 1.0 {
                 let new = (e.zoom * f).clamp(0.2, 2.5);
                 let world = (p - rect.min - e.pan) / e.zoom;
                 e.zoom = new;
@@ -1075,11 +1103,16 @@ impl PainterApp {
         e.multi.retain(|id| d.graph.node(*id).is_some());
         let size_of = |n: &graph::Node| lib.find(&n.def).map_or(node_size(0, true), |def| node_size(def.inputs.len(), !def.shading));
 
-        // F frames the selection, or everything; a graph just opened is framed.
-        let frame_key = over && !typing && ui.input(|i| i.key_pressed(egui::Key::F));
+        // F (Blender: Numpad .) frames the selection, or everything; Home everything in
+        // Blender's controls. A graph just opened is framed.
+        let all_key = blender && over && !typing && ui.input(|i| i.key_pressed(egui::Key::Home) && !crate::pen::from_numpad(egui::Key::Num7));
+        let frame_key = all_key
+            || over && !typing && ui.input(|i| {
+                if blender { i.key_pressed(egui::Key::Period) && crate::pen::from_numpad(egui::Key::Period) } else { i.key_pressed(egui::Key::F) }
+            });
         if (frame_key || e.frame_next) && !d.graph.nodes.is_empty() && rect.width() > 100.0 {
             e.frame_next = false;
-            let pick: Vec<&graph::Node> = if e.multi.is_empty() {
+            let pick: Vec<&graph::Node> = if e.multi.is_empty() || all_key {
                 d.graph.nodes.iter().collect()
             } else {
                 d.graph.nodes.iter().filter(|n| e.multi.contains(&n.id)).collect()
@@ -1325,13 +1358,46 @@ impl PainterApp {
             }
         }
 
+        // Blender: a Ctrl+right-drag stroke cuts the links it crosses.
+        let cut = &mut self.nav.cut;
+        if blender && mods.ctrl && bg.drag_started_by(egui::PointerButton::Secondary) {
+            cut.clear();
+            cut.extend(ui.input(|i| i.pointer.press_origin()));
+        }
+        if !cut.is_empty() {
+            cut.extend(ui.input(|i| i.pointer.latest_pos()));
+            painter.add(egui::Shape::line(cut.clone(), Stroke::new(1.5, Color32::from_rgb(255, 90, 80))));
+            if !ui.input(|i| i.pointer.secondary_down()) {
+                let mut severed = Vec::new();
+                for n in &d.graph.nodes {
+                    for (input, from) in &n.links {
+                        if let (Some(a), Some((_, _, b))) = (out_pins.get(from), in_pins.iter().find(|(id, name, _)| *id == n.id && name == input))
+                            && crosses(cut, *a, *b, zoom)
+                        {
+                            severed.push((n.id, input.clone()));
+                        }
+                    }
+                }
+                for (id, input) in severed {
+                    if let Some(n) = d.graph.nodes.iter_mut().find(|n| n.id == id) {
+                        n.links.remove(&input);
+                        changed = true;
+                    }
+                }
+                cut.clear();
+            }
+        }
+
         // Empty canvas: click deselects; right-click, Space or Tab adds a node.
         if bg.clicked() {
             e.selected = None;
             e.multi.clear();
             e.menu = None;
         }
-        let key_menu = over && !typing && e.menu.is_none() && ui.input(|i| i.key_pressed(egui::Key::Space) || i.key_pressed(egui::Key::Tab));
+        let key_menu = over && !typing && e.menu.is_none()
+            && ui.input(|i| {
+                i.key_pressed(egui::Key::Space) || i.key_pressed(egui::Key::Tab) || (blender && i.modifiers.shift && !i.modifiers.command && i.key_pressed(egui::Key::A))
+            });
         if bg.secondary_clicked() || key_menu {
             if let Some(p) = ui.input(|i| i.pointer.latest_pos()).filter(|p| rect.contains(*p)) {
                 e.menu = Some(AddMenu { at: to_world(p), screen: p, link_from: None, focus: true });
@@ -1355,12 +1421,18 @@ impl PainterApp {
             let (del, dup, copy, paste) = ui.input(|i| {
                 let cmd = |k| i.modifiers.command && i.key_pressed(k);
                 (
-                    i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace),
-                    cmd(egui::Key::D),
+                    i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace) || (blender && !i.modifiers.any() && i.key_pressed(egui::Key::X)),
+                    cmd(egui::Key::D) || (blender && i.modifiers.shift && !i.modifiers.command && i.key_pressed(egui::Key::D)),
                     cmd(egui::Key::C) || i.events.iter().any(|e| matches!(e, egui::Event::Copy)),
                     cmd(egui::Key::V) || i.events.iter().any(|e| matches!(e, egui::Event::Paste(_))),
                 )
             });
+            // Blender: A selects every node, Alt+A none.
+            let select_all = ui.input(|i| (blender && !i.modifiers.command && !i.modifiers.shift && i.key_pressed(egui::Key::A)).then_some(!i.modifiers.alt));
+            if let Some(all) = select_all {
+                e.multi = if all { d.graph.nodes.iter().map(|n| n.id).collect() } else { Vec::new() };
+                e.selected = e.multi.last().copied();
+            }
             if del && !e.multi.is_empty() {
                 for id in std::mem::take(&mut e.multi) {
                     // A folder's layers are removed in the layer stack.
@@ -1398,7 +1470,7 @@ impl PainterApp {
         painter.text(
             rect.left_bottom() + vec2(8.0, -6.0),
             egui::Align2::LEFT_BOTTOM,
-            "Right-click / Space: add node  ·  Drag empty: select  ·  F: frame  ·  Ctrl+D / C / V  ·  Del  ·  Middle drag: pan",
+            super::controls::hints(controls).graph,
             egui::FontId::proportional(11.0),
             theme::TEXT_DIM,
         );
@@ -1707,5 +1779,12 @@ mod tests {
         assert_eq!(b2.params["gamma"], Value::Float(2.0));
         assert_eq!(b2.pos, [110.0, 20.0]);
         assert_eq!(unique_stem(&Library::load(None), "noise"), "noise");
+    }
+
+    #[test]
+    fn a_stroke_across_a_link_cuts_it() {
+        let (a, b) = (pos2(0.0, 0.0), pos2(200.0, 100.0));
+        assert!(crosses(&[pos2(100.0, -50.0), pos2(100.0, 150.0)], a, b, 1.0));
+        assert!(!crosses(&[pos2(100.0, 80.0), pos2(100.0, 150.0)], a, b, 1.0), "stops short of it");
     }
 }

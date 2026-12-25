@@ -3110,3 +3110,1891 @@ fn clone_smear_and_stencil() {
         assert!(at(&px, 16, 64).iter().all(|&v| v < 20), "{name}: nothing outside the image");
     }
 }
+
+/// Delete removes what the layer stack highlights: the mask, then the layer. Both undo, and
+/// the key leaves the stack alone outside the paint workspace.
+#[test]
+#[ignore]
+fn delete_key_removes_the_selected_mask_or_layer() {
+    use crate::app::{PainterApp, Workspace};
+    let mut setup = egui_wgpu::WgpuSetupCreateNew::without_display_handle();
+    setup.device_descriptor = Arc::new(|adapter| wgpu::DeviceDescriptor {
+        label: Some("ui test device"),
+        required_limits: adapter.limits(),
+        ..Default::default()
+    });
+    let mut harness = egui_kittest::Harness::builder()
+        .with_size([1600.0, 1000.0])
+        .with_pixels_per_point(1.0)
+        .with_accessibility_check(false)
+        .wgpu_setup(egui_wgpu::WgpuSetup::CreateNew(setup))
+        .build_eframe(|cc| PainterApp::new(cc).expect("app starts"));
+    harness.run_steps(4);
+    harness.state_mut().test_close_dialogs();
+    harness.run_steps(2);
+    let idx = harness.state_mut().test_add_masked_fill();
+    let count = idx + 1;
+    let state = |h: &mut egui_kittest::Harness<'_, PainterApp>| {
+        let e = h.state_mut().test_engine_mut();
+        (e.layers.len(), e.layers.get(idx).is_some_and(|l| l.mask.is_some()))
+    };
+    let press = |h: &mut egui_kittest::Harness<'_, PainterApp>| {
+        h.key_press(egui::Key::Delete);
+        h.run_steps(3);
+    };
+    harness.state_mut().test_select(idx, true);
+    harness.state_mut().set_workspace(Workspace::Designer);
+    harness.run_steps(2);
+    press(&mut harness);
+    assert_eq!(state(&mut harness), (count, true), "nothing goes in the designer");
+    harness.state_mut().set_workspace(Workspace::Paint);
+    harness.run_steps(2);
+
+    press(&mut harness);
+    assert_eq!(state(&mut harness), (count, false), "only the mask goes");
+    harness.state_mut().test_undo_step();
+    assert_eq!(state(&mut harness), (count, true), "undo brings the mask back");
+
+    harness.state_mut().test_select(idx, false);
+    press(&mut harness);
+    assert_eq!(state(&mut harness), (count - 1, false), "the layer goes");
+    harness.state_mut().test_undo_step();
+    assert_eq!(state(&mut harness), (count, true), "undo brings the layer back with its mask");
+}
+
+/// Up and Down step the views; a bake with its window open shows the baked model, and closing
+/// the window goes back to the material. The export window has no GLB button (File has it).
+/// Saves pictures to `target/bake_test/ui/`.
+#[test]
+#[ignore]
+fn arrows_step_views_and_a_bake_shows_the_model() {
+    use crate::app::PainterApp;
+    use egui_kittest::kittest::Queryable;
+    let mut setup = egui_wgpu::WgpuSetupCreateNew::without_display_handle();
+    setup.device_descriptor = Arc::new(|adapter| wgpu::DeviceDescriptor {
+        label: Some("ui test device"),
+        required_limits: adapter.limits(),
+        ..Default::default()
+    });
+    let mut harness = egui_kittest::Harness::builder()
+        .with_size([1600.0, 1000.0])
+        .with_pixels_per_point(1.0)
+        .with_accessibility_check(false)
+        .wgpu_setup(egui_wgpu::WgpuSetup::CreateNew(setup))
+        .build_eframe(|cc| PainterApp::new(cc).expect("app starts"));
+    harness.run_steps(4);
+    harness.state_mut().test_close_dialogs();
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/bake_test/ui");
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let press = |harness: &mut egui_kittest::Harness<'_, PainterApp>, key| {
+        harness.key_press(key);
+        harness.run_steps(2);
+        harness.state().test_view_mode()
+    };
+    use egui::Key::{ArrowDown, ArrowUp};
+    assert_eq!(press(&mut harness, ArrowDown), ViewMode::BaseColor);
+    assert_eq!(press(&mut harness, ArrowDown), ViewMode::Roughness);
+    assert_eq!(press(&mut harness, ArrowUp), ViewMode::BaseColor);
+    assert_eq!(press(&mut harness, ArrowUp), ViewMode::Material);
+    assert_eq!(press(&mut harness, ArrowUp), ViewMode::MissedRays, "wraps to the end");
+    assert_eq!(press(&mut harness, ArrowDown), ViewMode::Material);
+
+    let ctx = harness.ctx.clone();
+    let start = std::time::Instant::now();
+    while !harness.state_mut().test_bake_in_window(&ctx) {
+        harness.run_steps(1);
+        assert!(start.elapsed().as_secs() < 120, "the bake finishes");
+    }
+    harness.run_steps(4);
+    assert_eq!(harness.state().test_view_mode(), ViewMode::BakedModel);
+    harness.render().expect("renders").save(dir.join("baked_model.png")).unwrap();
+    assert_eq!(press(&mut harness, ArrowDown), ViewMode::Map(0));
+    harness.render().expect("renders").save(dir.join("baked_ao.png")).unwrap();
+    assert_eq!(press(&mut harness, ArrowUp), ViewMode::BakedModel);
+    harness.state_mut().test_set_bake_window(false);
+    harness.run_steps(2);
+    assert_eq!(harness.state().test_view_mode(), ViewMode::Material);
+
+    harness.get_by_label("File").click();
+    harness.run_steps(4);
+    harness.get_by_label_contains("Export GLB model");
+    harness.render().expect("renders").save(dir.join("file_menu.png")).unwrap();
+    harness.key_press(egui::Key::Escape);
+    harness.run_steps(4);
+    harness.state_mut().test_open_export();
+    harness.run_steps(4);
+    assert!(harness.query_by_label_contains("GLB").is_none());
+    harness.render().expect("renders").save(dir.join("export.png")).unwrap();
+}
+
+/// The bake window's texture size: picking one there changes the texture set, and the maps
+/// baked after it have that size, also when a live preview covered the bake. Saves pictures
+/// to `target/bake_test/ui/`.
+#[test]
+#[ignore]
+fn bake_window_picks_the_texture_size() {
+    use crate::app::PainterApp;
+    use egui_kittest::kittest::Queryable;
+    let mut setup = egui_wgpu::WgpuSetupCreateNew::without_display_handle();
+    setup.device_descriptor = Arc::new(|adapter| wgpu::DeviceDescriptor {
+        label: Some("ui test device"),
+        required_limits: adapter.limits(),
+        ..Default::default()
+    });
+    let mut harness = egui_kittest::Harness::builder()
+        .with_size([1600.0, 1300.0])
+        .with_pixels_per_point(1.0)
+        .with_accessibility_check(false)
+        .wgpu_setup(egui_wgpu::WgpuSetup::CreateNew(setup))
+        .build_eframe(|cc| PainterApp::new(cc).expect("app starts"));
+    harness.run_steps(4);
+    harness.state_mut().test_close_dialogs();
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/bake_test/ui");
+    std::fs::create_dir_all(&dir).unwrap();
+
+    type H<'a> = egui_kittest::Harness<'a, PainterApp>;
+    let wait = |harness: &mut H<'_>, what: &str, done: &dyn Fn(&PainterApp) -> bool| {
+        let start = std::time::Instant::now();
+        while !done(harness.state()) {
+            harness.run_steps(1);
+            assert!(start.elapsed().as_secs() < 60, "{what}");
+        }
+        harness.run_steps(4);
+    };
+    // The texture set panel behind the window has the same dropdown: take the one level with
+    // the window's label.
+    let pick = |harness: &mut H<'_>, from: u32, to: u32| {
+        let row = harness.get_by_label("Texture size").rect().center().y;
+        let shown = format!("{from} x {from}");
+        harness.query_all_by_value(&shown).find(|n| (n.rect().center().y - row).abs() < 6.0).expect("the size dropdown").click();
+        harness.run_steps(4);
+        harness.get_by_label(&format!("{to} x {to}")).click();
+        harness.run_steps(4);
+    };
+    let bake = |harness: &mut H<'_>| {
+        harness.get_by_label(&crate::theme::with_icon(crate::icons::FIRE, "Bake")).click();
+        harness.run_steps(2);
+        wait(harness, "the bake finishes", &|app| !app.test_baking());
+    };
+
+    // Start from a set never baked (preferences may bake on load).
+    harness.state_mut().test_pick_size(256);
+    harness.run_steps(2);
+    wait(&mut harness, "the start-up bake finishes", &|app| !app.test_baking());
+    harness.state_mut().test_forget_bake();
+    harness.state_mut().test_set_bake_window(true);
+    wait(&mut harness, "a preview at 256", &|app| app.test_preview_shown());
+    harness.render().expect("renders").save(dir.join("bake_size_small.png")).unwrap();
+
+    // Only a preview so far: picking a size must not bake by itself.
+    pick(&mut harness, 256, 1024);
+    assert_eq!(harness.state().test_bake_size().0, 1024);
+    assert!(!harness.state().test_baking());
+    bake(&mut harness);
+    assert_eq!(harness.state().test_bake_size(), (1024, Some((1024, 1024))));
+    harness.render().expect("renders").save(dir.join("bake_size.png")).unwrap();
+
+    // A preview over that bake: picking a size bakes again at it, and neither the preview
+    // nor the old bake comes back.
+    harness.state_mut().test_nudge_bake_setting();
+    wait(&mut harness, "a preview over the bake", &|app| app.test_preview_shown());
+    pick(&mut harness, 1024, 2048);
+    wait(&mut harness, "the re-bake finishes", &|app| !app.test_baking());
+    assert_eq!(harness.state().test_bake_size(), (2048, Some((2048, 2048))));
+    bake(&mut harness);
+    harness.state_mut().test_nudge_bake_setting();
+    wait(&mut harness, "a preview at 2048", &|app| app.test_preview_shown());
+    harness.state_mut().test_set_bake_window(false);
+    harness.run_steps(4);
+    assert!(harness.state().test_preview_ended());
+    assert_eq!(harness.state().test_bake_size(), (2048, Some((2048, 2048))));
+
+    // Changed (from the texture set panel) while a first bake runs: it starts again.
+    harness.state_mut().test_pick_size(512);
+    wait(&mut harness, "the re-bake finishes", &|app| !app.test_baking());
+    let ctx = harness.ctx.clone();
+    harness.state_mut().test_start_first_bake(&ctx);
+    harness.state_mut().test_pick_size(1024);
+    harness.run_steps(1);
+    wait(&mut harness, "the restarted bake finishes", &|app| !app.test_baking());
+    assert_eq!(harness.state().test_bake_size(), (1024, Some((1024, 1024))));
+}
+
+/// The app's own GLB export of its start scene, mesh maps baked, to `target/bake_test/glb_app/`.
+#[test]
+#[ignore]
+fn app_exports_a_glb() {
+    use crate::app::PainterApp;
+    let mut setup = egui_wgpu::WgpuSetupCreateNew::without_display_handle();
+    setup.device_descriptor = Arc::new(|adapter| wgpu::DeviceDescriptor {
+        label: Some("ui test device"),
+        required_limits: adapter.limits(),
+        ..Default::default()
+    });
+    let mut harness = egui_kittest::Harness::builder()
+        .with_size([1600.0, 1000.0])
+        .with_pixels_per_point(1.0)
+        .with_accessibility_check(false)
+        .wgpu_setup(egui_wgpu::WgpuSetup::CreateNew(setup))
+        .build_eframe(|cc| PainterApp::new(cc).expect("app starts"));
+    harness.run_steps(4);
+    harness.state_mut().test_close_dialogs();
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/bake_test/glb_app");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("ball.glb");
+    let _ = std::fs::remove_file(&path);
+    let ctx = harness.ctx.clone();
+    let start = std::time::Instant::now();
+    while !harness.state_mut().test_export_glb(&path, &ctx) {
+        harness.run_steps(1);
+        assert!(start.elapsed().as_secs() < 120, "the export finishes");
+    }
+    assert!(std::fs::metadata(&path).unwrap().len() > 100_000);
+}
+
+/// A GLB of a two-material mesh: read back, it has a material per texture set, the mesh in
+/// its original units, and the same pixels as the glTF texture template writes.
+#[test]
+#[ignore]
+fn glb_holds_the_model_and_its_textures() {
+    use crate::engine::{EMISSION, FillParams, OPACITY};
+    use crate::export::{self, Format, Padding, Settings};
+    let rs = render_state();
+    let mut mesh = crate::mesh::set_tests::split_plane();
+    // As if imported far from the origin in centimeters.
+    mesh.center = glam::Vec3::new(10.0, 20.0, 30.0);
+    mesh.scale = 0.01;
+    let mesh = Arc::new(mesh);
+    assert_eq!(mesh.sets.len(), 2);
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/bake_test/glb");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let template = export::builtin_templates().into_iter().find(|t| t.name.starts_with("glTF")).unwrap();
+
+    let mut undo = crate::undo::UndoStack::default();
+    let (mut images, mut files) = (Vec::new(), Vec::new());
+    for (k, set) in mesh.sets.iter().enumerate() {
+        let gpu_mesh = GpuMesh::new(&rs.device, &mesh);
+        let mut engine = Engine::new(&rs, &gpu_mesh, (mesh.bounds_min, mesh.bounds_max), 256);
+        let mut fill = FillParams::default();
+        fill.mat.color = if k == 0 { [0.8, 0.2, 0.1] } else { [0.1, 0.3, 0.9] };
+        fill.mat.rough = 0.3;
+        fill.mat.metal = k as f32;
+        if k == 1 {
+            fill.mat.enabled[OPACITY] = true;
+            fill.mat.opacity = 0.5;
+            fill.mat.enabled[EMISSION] = true;
+            fill.mat.emission = [0.0, 1.0, 0.5];
+        }
+        engine.add_fill_layer(0, None, "Fill".into(), fill, &mut undo);
+        engine.composite();
+        let snap = export::snapshot(&engine, &rs.device, &rs.queue, mesh.clone());
+        let settings = Settings {
+            folder: dir.clone(),
+            mesh_name: "Plane".into(),
+            project_name: "Test".into(),
+            set_name: set.name.clone(),
+            udim: None,
+            set_count: 2,
+            format: Format::Png,
+            depth: export::Depth::U8,
+            size: Some(128),
+            padding: Padding::Infinite,
+            normal_strength: 1.0,
+            use_baked_normal: false,
+        };
+        files.push(export::export(&snap, &template, &settings).expect("exports"));
+        images.push(export::pbr_images(&snap, &settings).expect("images"));
+    }
+    let path = dir.join("plane.glb");
+    crate::glb::write(&path, &mesh, &images).expect("writes");
+
+    let glb = std::fs::read(&path).unwrap();
+    let u32_at = |i: usize| u32::from_le_bytes(glb[i..i + 4].try_into().unwrap()) as usize;
+    assert_eq!((&glb[..4], u32_at(4), u32_at(8)), (&b"glTF"[..], 2, glb.len()));
+    let json_len = u32_at(12);
+    assert_eq!((&glb[16..20], json_len % 4), (&b"JSON"[..], 0));
+    let doc: serde_json::Value = serde_json::from_slice(&glb[20..20 + json_len]).unwrap();
+    let bin = &glb[28 + json_len..];
+    assert_eq!((&glb[24 + json_len..28 + json_len], u32_at(20 + json_len)), (&b"BIN\0"[..], bin.len()));
+    let at = |v: &serde_json::Value| v.as_u64().unwrap() as usize;
+    let view = |i: usize| {
+        let v = &doc["bufferViews"][i];
+        &bin[at(&v["byteOffset"])..at(&v["byteOffset"]) + at(&v["byteLength"])]
+    };
+    let floats = |i: usize| -> Vec<f32> {
+        view(at(&doc["accessors"][i]["bufferView"])).chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect()
+    };
+
+    let prims = doc["meshes"][0]["primitives"].as_array().unwrap();
+    assert_eq!(prims.len(), 2);
+    let attr = |name: &str| floats(at(&prims[0]["attributes"][name]));
+    let (pos, nrm, tan, uv) = (attr("POSITION"), attr("NORMAL"), attr("TANGENT"), attr("TEXCOORD_0"));
+    assert_eq!(uv.len() / 2, mesh.vertices.len());
+    let want = glam::Vec3::from_array(mesh.vertices[0].pos) * 100.0 + mesh.center;
+    assert!((glam::Vec3::from_slice(&pos[..3]) - want).length() < 1e-3, "original units and placement");
+    let mut tris = 0;
+    for prim in prims {
+        let idx: Vec<usize> = view(at(&doc["accessors"][at(&prim["indices"])]["bufferView"])).chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize).collect();
+        tris += idx.len() / 3;
+        // The bitangent (normal x tangent * w) points up the texture: against v.
+        for t in idx.chunks_exact(3) {
+            let v3 = |a: &[f32], i: usize| glam::Vec3::from_slice(&a[i * 3..i * 3 + 3]);
+            let st = |i: usize| glam::Vec2::new(uv[i * 2], uv[i * 2 + 1]);
+            let (e1, e2) = (v3(&pos, t[1]) - v3(&pos, t[0]), v3(&pos, t[2]) - v3(&pos, t[0]));
+            let (d1, d2) = (st(t[1]) - st(t[0]), st(t[2]) - st(t[0]));
+            let down = (e2 * d1.x - e1 * d2.x) / d1.perp_dot(d2);
+            let i = t[0];
+            let bitangent = v3(&nrm, i).cross(glam::Vec3::from_slice(&tan[i * 4..i * 4 + 3])) * tan[i * 4 + 3];
+            assert!(bitangent.dot(down) < 0.0, "tangent handedness");
+        }
+    }
+    assert_eq!(tris, mesh.triangle_count());
+
+    let image = |tex: &serde_json::Value| {
+        let source = at(&doc["textures"][at(&tex["index"])]["source"]);
+        image::load_from_memory(view(at(&doc["images"][source]["bufferView"]))).unwrap()
+    };
+    for (k, set) in mesh.sets.iter().enumerate() {
+        let m = &doc["materials"][at(&prims[k]["material"])];
+        assert_eq!(m["name"], set.name.as_str());
+        assert_eq!(m["alphaMode"] == "BLEND", k == 1, "only the see-through set blends");
+        assert_eq!(m["emissiveTexture"].is_object(), k == 1, "only the glowing set emits");
+        let pbr = &m["pbrMetallicRoughness"];
+        for (name, tex) in [
+            ("baseColor", &pbr["baseColorTexture"]),
+            ("occlusionRoughnessMetallic", &pbr["metallicRoughnessTexture"]),
+            ("normal", &m["normalTexture"]),
+            ("emissive", &m["emissiveTexture"]),
+        ] {
+            let file = files[k].iter().find(|f| f.to_string_lossy().ends_with(&format!("_{name}.png")));
+            assert_eq!(file.is_some(), tex.is_object(), "{name}");
+            let Some(file) = file else { continue };
+            let (a, b) = (image::open(file).unwrap(), image(tex));
+            assert_eq!((b.width(), b.color()), (128, a.color()), "{name}");
+            assert!(a.as_bytes() == b.as_bytes(), "{name} of {} differs from the exported file", set.name);
+        }
+    }
+}
+
+/// Blender controls in the running UI: the middle button navigates, the wheel and keypad
+/// views work, F resizes the brush, neither the middle nor the right button paints, and
+/// the app's own controls still behave as before. Saves pictures to
+/// `target/bake_test/ui/controls_*.png`; the axis views use `target/bake_test/sides.fbx`
+/// (a cube labeled with Blender's view names, exported with Blender's FBX defaults) if
+/// it is there.
+#[test]
+#[ignore]
+fn blender_controls_drive_the_views() {
+    use crate::app::PainterApp;
+    use egui::{Event, Key, Modifiers, PointerButton as B};
+    let mut setup = egui_wgpu::WgpuSetupCreateNew::without_display_handle();
+    setup.device_descriptor = Arc::new(|adapter| wgpu::DeviceDescriptor {
+        label: Some("ui test device"),
+        required_limits: adapter.limits(),
+        ..Default::default()
+    });
+    let mut harness = egui_kittest::Harness::builder()
+        .with_size([1600.0, 1000.0])
+        .with_pixels_per_point(1.0)
+        .with_accessibility_check(false)
+        .wgpu_setup(egui_wgpu::WgpuSetup::CreateNew(setup))
+        .build_eframe(|cc| PainterApp::new(cc).expect("app starts"));
+    type H<'a> = egui_kittest::Harness<'a, PainterApp>;
+    harness.run_steps(4);
+    harness.state_mut().test_close_dialogs();
+    harness.state_mut().test_set_controls("blender");
+    harness.state_mut().test_add_paint_layer();
+    harness.run_steps(3);
+    // The startup bake's progress bar takes a few pixels from the views while it shows.
+    let start = std::time::Instant::now();
+    while harness.state().test_baking() {
+        harness.run_steps(1);
+        assert!(start.elapsed().as_secs() < 120, "the bake finishes");
+    }
+    harness.run_steps(3);
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/bake_test/ui");
+    std::fs::create_dir_all(&dir).unwrap();
+    let shot = |h: &mut H<'_>, name: &str| h.render().expect("renders").save(dir.join(format!("controls_{name}.png"))).unwrap();
+
+    let event = |h: &mut H<'_>, e: Event| {
+        h.input_mut().events.push(e);
+        h.run_steps(1);
+    };
+    let button = |h: &mut H<'_>, pos, button, pressed, mods| {
+        event(h, Event::PointerButton { pos, button, pressed, modifiers: mods });
+    };
+    let drag = |h: &mut H<'_>, b, mods: Modifiers, from: egui::Pos2, by: egui::Vec2| {
+        event(h, Event::ModifiersChanged(mods));
+        event(h, Event::PointerMoved(from));
+        button(h, from, b, true, mods);
+        for i in 1..=8 {
+            event(h, Event::PointerMoved(from + by * (i as f32 / 8.0)));
+        }
+        button(h, from + by, b, false, mods);
+        event(h, Event::ModifiersChanged(Modifiers::NONE));
+        h.run_steps(1);
+    };
+    let key = |h: &mut H<'_>, k, mods: Modifiers| {
+        if mods.any() {
+            h.key_press_modifiers(mods, k);
+        } else {
+            h.key_press(k);
+        }
+        h.run_steps(2);
+    };
+    let pad = |h: &mut H<'_>, k, mods| {
+        crate::pen::test_note_key(k, true);
+        key(h, k, mods);
+        crate::pen::test_note_key(k, false);
+    };
+    let near = |a: f32, b: f32| (a - b).abs() < 1e-3;
+    let none = Modifiers::NONE;
+
+    let rect = harness.state().test_view_rect().expect("the 3D view");
+    let center = rect.center();
+    event(&mut harness, Event::PointerMoved(center));
+    let untouched = harness.state().test_undo_serial();
+
+    // MMB orbits, 0.4 degrees per pixel, and over the top.
+    harness.state_mut().test_set_camera(0.0, 0.0, 5.0);
+    drag(&mut harness, B::Middle, none, center, egui::vec2(100.0, 50.0));
+    let (yaw, pitch, dist, _) = harness.state().test_camera();
+    assert!(near(yaw, -40f32.to_radians()) && near(pitch, 20f32.to_radians()) && near(dist, 5.0), "orbit: {yaw} {pitch} {dist}");
+    harness.state_mut().test_set_camera(0.0, 1.5, 5.0);
+    drag(&mut harness, B::Middle, none, center, egui::vec2(0.0, 100.0));
+    assert!(harness.state().test_camera().1 > 2.0, "over the top");
+
+    // Shift+MMB pans with the point under the cursor; Ctrl+MMB zooms; the wheel steps.
+    harness.state_mut().test_set_camera(0.3, 0.2, 5.0);
+    harness.run_steps(1);
+    let held = harness.state().test_hit(center).expect("the mesh is in the middle");
+    let by = egui::vec2(90.0, -60.0);
+    drag(&mut harness, B::Middle, Modifiers::SHIFT, center, by);
+    let after = harness.state().test_project(held);
+    assert!(after.distance(center + by) < 1.5, "pan: {after:?} {:?}", center + by);
+    assert!(near(harness.state().test_camera().0, 0.3), "panning doesn't turn");
+    harness.state_mut().test_set_camera(0.3, 0.2, 5.0);
+    drag(&mut harness, B::Middle, Modifiers::CTRL, center, egui::vec2(0.0, -100.0));
+    let dist = harness.state().test_camera().2;
+    assert!(near(dist, 5.0 * (-0.6f32).exp()), "up is closer: {dist}");
+    harness.state_mut().test_set_camera(0.3, 0.2, 5.0);
+    event(&mut harness, Event::PointerMoved(center));
+    event(
+        &mut harness,
+        Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, 1.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: none,
+        },
+    );
+    harness.run_steps(20);
+    let dist = harness.state().test_camera().2;
+    assert!(near(dist, 5.0 / 1.2), "one notch: {dist}");
+
+    // Keypad views; the top row keeps picking tools.
+    harness.state_mut().test_set_camera(0.3, 0.2, 5.0);
+    key(&mut harness, Key::Num1, none);
+    assert!(near(harness.state().test_camera().0, 0.3), "the top row doesn't turn the view");
+    pad(&mut harness, Key::Num4, none);
+    assert!(near(harness.state().test_camera().0, 0.3 - 15f32.to_radians()));
+    pad(&mut harness, Key::Num8, none);
+    assert!(near(harness.state().test_camera().1, 0.2 + 15f32.to_radians()));
+    pad(&mut harness, Key::Num9, none);
+    assert!(near(harness.state().test_camera().0, 0.3 - 15f32.to_radians() + std::f32::consts::PI - std::f32::consts::TAU));
+    let half = std::f32::consts::FRAC_PI_2;
+    for (k, mods, yaw, pitch) in [
+        (Key::Num1, Modifiers::CTRL, std::f32::consts::PI, 0.0),
+        (Key::Num3, Modifiers::CTRL, -half, 0.0),
+        (Key::Num7, Modifiers::CTRL, 0.0, -half),
+        (Key::Num3, none, half, 0.0),
+    ] {
+        pad(&mut harness, k, mods);
+        let cam = harness.state().test_camera();
+        assert!(near(cam.0, yaw) && near(cam.1, pitch), "{k:?}: {cam:?}");
+    }
+    pad(&mut harness, Key::Plus, none);
+    assert!(near(harness.state().test_camera().2, 5.0 / 1.2));
+    key(&mut harness, Key::Home, none);
+    assert!(near(harness.state().test_camera().2, 5.2), "framed");
+    assert_eq!(harness.state().test_undo_serial(), untouched, "navigating painted nothing");
+
+    // F: move to resize, click to keep.
+    let size = harness.state().test_brush()[0];
+    event(&mut harness, Event::PointerMoved(center));
+    key(&mut harness, Key::F, none);
+    assert!(harness.state().test_radial_or_menu().0);
+    event(&mut harness, Event::PointerMoved(center + egui::vec2(40.0, 0.0)));
+    harness.run_steps(1);
+    shot(&mut harness, "resize");
+    assert!(near(harness.state().test_brush()[0], size + 80.0));
+    button(&mut harness, center + egui::vec2(40.0, 0.0), B::Primary, true, none);
+    event(&mut harness, Event::PointerMoved(center + egui::vec2(60.0, 30.0)));
+    button(&mut harness, center + egui::vec2(60.0, 30.0), B::Primary, false, none);
+    harness.run_steps(2);
+    assert!(!harness.state().test_radial_or_menu().0);
+    assert!(near(harness.state().test_brush()[0], size + 80.0), "kept");
+    assert_eq!(harness.state().test_undo_serial(), untouched, "the confirming click painted nothing");
+    // Escape and the right button put the old size back.
+    for cancel_with_mouse in [false, true] {
+        event(&mut harness, Event::PointerMoved(center));
+        key(&mut harness, Key::F, none);
+        event(&mut harness, Event::PointerMoved(center - egui::vec2(25.0, 0.0)));
+        assert!(near(harness.state().test_brush()[0], size + 30.0));
+        if cancel_with_mouse {
+            button(&mut harness, center, B::Secondary, true, none);
+            button(&mut harness, center, B::Secondary, false, none);
+        } else {
+            harness.key_press(Key::Escape);
+        }
+        harness.run_steps(2);
+        assert_eq!(harness.state().test_radial_or_menu(), (false, false), "no menu from the cancelling click");
+        assert!(near(harness.state().test_brush()[0], size + 80.0), "restored");
+    }
+    // Shift+F: flow, stronger toward the left. Enter keeps it.
+    event(&mut harness, Event::PointerMoved(center));
+    key(&mut harness, Key::F, Modifiers::SHIFT);
+    event(&mut harness, Event::PointerMoved(center + egui::vec2(82.5, 0.0)));
+    key(&mut harness, Key::Enter, none);
+    assert!(near(harness.state().test_brush()[1], 0.5), "flow: {}", harness.state().test_brush()[1]);
+    key(&mut harness, Key::F, Modifiers::SHIFT);
+    event(&mut harness, Event::PointerMoved(center - egui::vec2(82.5, 0.0)));
+    key(&mut harness, Key::Enter, none);
+
+    // The right and middle buttons never paint.
+    for (b, mods) in [(B::Middle, none), (B::Secondary, none), (B::Secondary, Modifiers::SHIFT), (B::Secondary, Modifiers::CTRL)] {
+        drag(&mut harness, b, mods, center, egui::vec2(30.0, 20.0));
+    }
+    let before = harness.state().test_camera();
+    drag(&mut harness, B::Secondary, none, center, egui::vec2(60.0, 0.0));
+    assert_eq!(harness.state().test_camera(), before, "the right button doesn't orbit");
+    assert_eq!(harness.state().test_undo_serial(), untouched);
+    // A right click opens the brush settings; a click beside them only closes them.
+    event(&mut harness, Event::PointerMoved(center));
+    button(&mut harness, center, B::Secondary, true, none);
+    button(&mut harness, center, B::Secondary, false, none);
+    harness.run_steps(3);
+    assert!(harness.state().test_radial_or_menu().1, "the brush menu");
+    shot(&mut harness, "brush_menu");
+    let beside = center - egui::vec2(100.0, 0.0);
+    drag(&mut harness, B::Primary, none, beside, egui::vec2(20.0, 0.0));
+    assert!(!harness.state().test_radial_or_menu().1);
+    assert_eq!(harness.state().test_undo_serial(), untouched);
+
+    // Z: the shading menu; 4 there is the wireframe. Shift+Z is the wireframe outright.
+    key(&mut harness, Key::Z, none);
+    shot(&mut harness, "shading_menu");
+    let wire = harness.state().test_symmetry_and_wire().1;
+    key(&mut harness, Key::Num4, none);
+    assert_eq!(harness.state().test_symmetry_and_wire().1, !wire);
+    assert!(!harness.state().test_radial_or_menu().1);
+    key(&mut harness, Key::Z, Modifiers::SHIFT);
+    assert_eq!(harness.state().test_symmetry_and_wire().1, wire);
+
+    // LMB paints, Ctrl+LMB erases.
+    drag(&mut harness, B::Primary, none, center, egui::vec2(60.0, 0.0));
+    let painted = harness.state().test_undo_serial();
+    assert_ne!(painted, untouched, "LMB paints");
+    drag(&mut harness, B::Primary, Modifiers::CTRL, center, egui::vec2(60.0, 0.0));
+    assert_ne!(harness.state().test_undo_serial(), painted, "Ctrl+LMB erases");
+
+    // The 2D view: MMB pans, the wheel zooms about the cursor, Home frames it.
+    let flat = harness.state().test_2d_rect().expect("the 2D view");
+    let (zoom, pan) = harness.state().test_cam2d();
+    drag(&mut harness, B::Middle, none, flat.center(), egui::vec2(50.0, 30.0));
+    let moved = harness.state().test_cam2d();
+    assert!(moved.0 == zoom && moved.1.distance(pan + glam::Vec2::new(50.0, 30.0)) < 1e-3, "{moved:?}");
+    event(
+        &mut harness,
+        Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, 1.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: none,
+        },
+    );
+    harness.run_steps(2);
+    assert!(near(harness.state().test_cam2d().0 / zoom, 1.25));
+    key(&mut harness, Key::Home, none);
+    assert!(near(harness.state().test_cam2d().0, zoom) && harness.state().test_cam2d().1 == glam::Vec2::ZERO);
+
+    // Ctrl+Space maximizes the view under the cursor and back; N and T hide panels.
+    key(&mut harness, Key::Space, Modifiers::CTRL);
+    assert_eq!(harness.state().test_layout(), 2);
+    key(&mut harness, Key::Space, Modifiers::CTRL);
+    assert_eq!(harness.state().test_layout(), 0);
+    key(&mut harness, Key::N, none);
+    key(&mut harness, Key::T, none);
+    harness.run_steps(2);
+    assert_eq!(harness.state().test_sidebar_and_toolbar_hidden(), (true, true));
+    shot(&mut harness, "no_panels");
+    assert!(harness.state().test_view_rect().unwrap().width() > rect.width(), "the views take the room");
+    key(&mut harness, Key::N, none);
+    key(&mut harness, Key::T, none);
+    harness.run_steps(2);
+    assert_eq!(harness.state().test_view_rect(), Some(rect));
+
+    // Help and preferences.
+    key(&mut harness, Key::F1, none);
+    harness.run_steps(3);
+    shot(&mut harness, "help");
+    key(&mut harness, Key::F1, none);
+    harness.state_mut().test_show_windows(false, true);
+    harness.run_steps(4);
+    shot(&mut harness, "preferences");
+    harness.state_mut().test_show_windows(false, false);
+
+    // The axis views, with the labeled cube when it's there.
+    let sides = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/bake_test/sides.fbx");
+    if sides.exists() {
+        let ctx = harness.ctx.clone();
+        harness.state_mut().test_load_mesh(Mesh::load_file(&sides).expect("loads"), &ctx);
+    }
+    key(&mut harness, Key::F2, none);
+    harness.run_steps(3);
+    let middle = harness.state().test_view_rect().unwrap().center();
+    event(&mut harness, Event::PointerMoved(middle));
+    for (k, name) in [(Key::Num1, "front"), (Key::Num3, "right"), (Key::Num7, "top")] {
+        pad(&mut harness, k, none);
+        harness.run_steps(3);
+        shot(&mut harness, name);
+    }
+    key(&mut harness, Key::F5, none);
+
+    // The app's own controls: as before.
+    harness.state_mut().test_set_controls("material_painter");
+    harness.run_steps(3);
+    let rect = harness.state().test_view_rect().unwrap();
+    let center = rect.center();
+    harness.state_mut().test_set_camera(0.0, 0.0, 5.0);
+    drag(&mut harness, B::Secondary, none, center, egui::vec2(80.0, 0.0));
+    let (yaw, pitch, ..) = harness.state().test_camera();
+    assert!(yaw < -0.4 && yaw > -0.65 && near(pitch, 0.0), "RMB orbits: {yaw}");
+    drag(&mut harness, B::Secondary, none, center, egui::vec2(0.0, 600.0));
+    assert!(near(harness.state().test_camera().1, 1.55), "and stops short of the pole");
+    let target = harness.state().test_camera().3;
+    drag(&mut harness, B::Middle, none, center, egui::vec2(50.0, 0.0));
+    assert!(harness.state().test_camera().3.distance(target) > 0.1, "MMB pans");
+    let yaw = harness.state().test_camera().0;
+    pad(&mut harness, Key::Num1, none);
+    assert_eq!(harness.state().test_camera().0, yaw, "the keypad picks tools here");
+    key(&mut harness, Key::F, none);
+    assert_eq!(harness.state().test_radial_or_menu(), (false, false));
+    assert!(near(harness.state().test_camera().2, 5.2) && harness.state().test_camera().3 == Vec3::ZERO, "F frames");
+    button(&mut harness, center, B::Secondary, true, none);
+    button(&mut harness, center, B::Secondary, false, none);
+    harness.run_steps(2);
+    assert_eq!(harness.state().test_radial_or_menu(), (false, false), "no brush menu");
+    harness.state_mut().test_set_controls("blender");
+    harness.run_steps(2);
+}
+
+/// Blender's node editor keys in the Material Designer: A selects all, Shift+D
+/// duplicates, X deletes, Shift+A opens the add menu.
+#[test]
+#[ignore]
+fn blender_keys_in_the_graph_editor() {
+    use crate::app::{PainterApp, Workspace};
+    use egui::{Key, Modifiers};
+    let mut setup = egui_wgpu::WgpuSetupCreateNew::without_display_handle();
+    setup.device_descriptor = Arc::new(|adapter| wgpu::DeviceDescriptor {
+        label: Some("ui test device"),
+        required_limits: adapter.limits(),
+        ..Default::default()
+    });
+    let mut harness = egui_kittest::Harness::builder()
+        .with_size([1600.0, 1000.0])
+        .with_pixels_per_point(1.0)
+        .with_accessibility_check(false)
+        .wgpu_setup(egui_wgpu::WgpuSetup::CreateNew(setup))
+        .build_eframe(|cc| PainterApp::new(cc).expect("app starts"));
+    harness.run_steps(4);
+    harness.state_mut().test_close_dialogs();
+    harness.state_mut().test_set_controls("blender");
+    harness.state_mut().test_add_graph_layer();
+    harness.run_steps(2);
+    harness.state_mut().set_workspace(Workspace::Designer);
+    harness.run_steps(4);
+    harness.hover_at(egui::pos2(800.0, 500.0));
+    harness.run_steps(2);
+    let (nodes, ..) = harness.state().test_graph();
+    assert!(nodes > 0, "a graph is open");
+    harness.key_press(Key::A);
+    harness.run_steps(2);
+    assert_eq!(harness.state().test_graph().1, nodes, "A selects all");
+    harness.key_press_modifiers(Modifiers::SHIFT, Key::D);
+    harness.run_steps(2);
+    assert_eq!(harness.state().test_graph().0, nodes * 2, "Shift+D duplicates");
+    harness.key_press(Key::X);
+    harness.run_steps(2);
+    assert_eq!(harness.state().test_graph().0, nodes, "X deletes the copies");
+    harness.key_press_modifiers(Modifiers::SHIFT, Key::A);
+    harness.run_steps(2);
+    assert!(harness.state().test_graph().2, "Shift+A opens the add menu");
+}
+
+/// The tabs of the workspaces besides painting are hidden until turned on; an
+/// open one keeps its tab, so there is a way back.
+#[test]
+#[ignore]
+fn workspace_tabs_are_optional() {
+    use crate::app::{PainterApp, Workspace};
+    use egui::{Key, Modifiers};
+    use egui_kittest::kittest::Queryable;
+    let mut setup = egui_wgpu::WgpuSetupCreateNew::without_display_handle();
+    setup.device_descriptor = Arc::new(|adapter| wgpu::DeviceDescriptor {
+        label: Some("ui test device"),
+        required_limits: adapter.limits(),
+        ..Default::default()
+    });
+    let mut harness = egui_kittest::Harness::builder()
+        .with_size([1600.0, 1000.0])
+        .with_pixels_per_point(1.0)
+        .with_accessibility_check(false)
+        .wgpu_setup(egui_wgpu::WgpuSetup::CreateNew(setup))
+        .build_eframe(|cc| PainterApp::new(cc).expect("app starts"));
+    harness.run_steps(4);
+    harness.state_mut().test_close_dialogs();
+    let tabs = |h: &egui_kittest::Harness<PainterApp>| ["Material Paint", "Material Designer", "Shader Maker"].map(|t| h.query_by_label_contains(t).is_some());
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/bake_test/ui");
+    std::fs::create_dir_all(&dir).unwrap();
+    harness.state_mut().test_set_tabs(false, false);
+    harness.run_steps(3);
+    assert_eq!(tabs(&harness), [false; 3], "one workspace needs no tabs");
+    harness.render().expect("renders").save(dir.join("tabs_hidden.png")).unwrap();
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::PageDown);
+    harness.run_steps(3);
+    assert!(harness.state().test_workspace() == Workspace::Paint, "Ctrl+PageDown skips hidden workspaces");
+    harness.state_mut().set_workspace(Workspace::Designer);
+    harness.run_steps(3);
+    assert_eq!(tabs(&harness), [true, true, false], "the open workspace keeps its tab");
+    harness.state_mut().set_workspace(Workspace::Paint);
+    harness.state_mut().test_set_tabs(true, true);
+    harness.run_steps(3);
+    assert_eq!(tabs(&harness), [true; 3]);
+    harness.state_mut().test_set_tabs(false, false);
+    harness.run_steps(2);
+}
+
+/// Like [`render_state`], with the timer the path tracer batches samples by.
+fn timed_render_state() -> egui_wgpu::RenderState {
+    let mut rs = render_state();
+    let features = rs.adapter.features() & wgpu::Features::TIMESTAMP_QUERY;
+    let desc = wgpu::DeviceDescriptor { required_limits: rs.adapter.limits(), required_features: features, ..Default::default() };
+    let mut request = std::pin::pin!(rs.adapter.request_device(&desc));
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    let (device, queue) = loop {
+        if let std::task::Poll::Ready(r) = std::future::Future::poll(request.as_mut(), &mut cx) {
+            break r.expect("a GPU device");
+        }
+    };
+    rs.renderer = Arc::new(egui::mutex::RwLock::new(egui_wgpu::Renderer::new(&device, rs.target_format, Default::default())));
+    (rs.device, rs.queue) = (device, queue);
+    rs
+}
+
+struct Traced {
+    rs: egui_wgpu::RenderState,
+    ctx: egui::Context,
+    rt: crate::raytrace::RayTracer,
+    env: crate::environment::Environment,
+    view: ViewSettings,
+}
+
+/// What it took to finish a picture.
+struct Run {
+    /// Until the first clean picture of the view was there (denoise on).
+    clean: Option<f32>,
+    done: f32,
+    frames: u32,
+}
+
+impl Traced {
+    fn new(mesh: &Mesh, rs: egui_wgpu::RenderState) -> Traced {
+        let mut rt = crate::raytrace::RayTracer::new(&rs);
+        rt.set_mesh(&rs.device, mesh, &crate::bvh::Bvh::from_mesh(mesh));
+        let env = crate::environment::EnvBaker::new(&rs.device)
+            .upload(&rs, &crate::environment::decode(&crate::environment::EnvSource::Builtin(0)).unwrap());
+        Traced { rs, ctx: egui::Context::default(), rt, env, view: ViewSettings::default() }
+    }
+
+    fn frame(&mut self, size: [u32; 2], engines: &[&Engine], cam: &OrbitCam, settings: &crate::raytrace::RtSettings) -> bool {
+        let more = self.rt.render(&self.ctx, &self.rs, size, engines, &self.env, cam, &self.view, settings);
+        self.rs.device.poll(wgpu::PollType::wait_indefinitely()).expect("device poll");
+        more
+    }
+
+    /// Renders until the picture is finished, as fast as it goes or `paced`
+    /// like a 60 Hz window (for times).
+    fn finish(&mut self, size: [u32; 2], engines: &[&Engine], cam: &OrbitCam, settings: &crate::raytrace::RtSettings, paced: bool) -> Run {
+        let start = std::time::Instant::now();
+        let (mut clean, mut frames) = (None, 0);
+        loop {
+            let began = std::time::Instant::now();
+            let more = self.frame(size, engines, cam, settings);
+            frames += 1;
+            if clean.is_none() && self.rt.test_denoised().is_some() {
+                clean = Some(start.elapsed().as_secs_f32());
+            }
+            if !more {
+                return Run { clean, done: start.elapsed().as_secs_f32(), frames };
+            }
+            assert!(start.elapsed().as_secs() < 120, "the path tracer finishes");
+            let frame = if paced { 1.0 / 60.0 } else { 0.001 };
+            std::thread::sleep(std::time::Duration::from_secs_f32(frame).saturating_sub(began.elapsed()));
+        }
+    }
+
+    /// Renders frames until `done`, for a bounded time.
+    fn until(&mut self, size: [u32; 2], engines: &[&Engine], cam: &OrbitCam, settings: &crate::raytrace::RtSettings, what: &str, done: impl Fn(&crate::raytrace::RayTracer) -> bool) {
+        let start = std::time::Instant::now();
+        while !done(&self.rt) {
+            assert!(start.elapsed().as_secs() < 30, "no {what} after 30 s");
+            self.frame(size, engines, cam, settings);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    /// Forgets the accumulation, as a change of view would.
+    fn restart(&mut self, size: [u32; 2], engines: &[&Engine], cam: &OrbitCam, settings: &crate::raytrace::RtSettings) {
+        let away = OrbitCam { yaw: cam.yaw + 0.5, ..*cam };
+        self.frame(size, engines, &away, settings);
+        self.until(size, engines, &away, settings, "end of the denoise job", |rt| !rt.test_job());
+    }
+
+    fn image(&self) -> Vec<u8> {
+        read_texture(&self.rs.device, &self.rs.queue, self.rt.test_display())
+    }
+}
+
+/// Root mean square error of the color channels, in 8-bit display levels.
+fn rmse(a: &[u8], b: &[u8]) -> f64 {
+    let sum: f64 = a.chunks(4).zip(b.chunks(4)).flat_map(|(a, b)| (0..3).map(move |i| (a[i] as f64 - b[i] as f64).powi(2))).sum();
+    (sum / (a.len() / 4 * 3) as f64).sqrt()
+}
+
+fn mean(a: &[u8]) -> [f64; 3] {
+    std::array::from_fn(|i| a.chunks(4).map(|p| p[i] as f64).sum::<f64>() / (a.len() / 4) as f64)
+}
+
+fn require_oidn() {
+    assert!(crate::denoise::find_dir().is_some(), "the denoise tests need the oidn folder in the project folder");
+}
+
+/// The material ball in worn paint over steel: metal and rough paint with
+/// fine detail.
+fn denoise_scene() -> (Mesh, egui_wgpu::RenderState, Engine) {
+    let mesh = crate::mesh::Primitive::MaterialBall.build();
+    let rs = timed_render_state();
+    let gpu_mesh = GpuMesh::new(&rs.device, &mesh);
+    let res = 2048;
+    let mut engine = Engine::new(&rs, &gpu_mesh, (mesh.bounds_min, mesh.bounds_max), res);
+    let (maps, report, _) = run_bake(&rs.device, &rs.queue, &mesh, &gpu_mesh, &BakeSettings::default(), res);
+    engine.set_maps(maps, report);
+    // Worn paint over steel: metal and rough paint with fine detail.
+    let mut undo = crate::undo::UndoStack::default();
+    let smart = presets::SMART_MATERIALS.iter().find(|s| s.name == "Painted Steel Worn").expect("smart material");
+    crate::app::add_smart_material(&mut engine, &mut undo, smart, 0, None);
+    engine.composite();
+
+    (mesh, rs, engine)
+}
+
+/// The path tracer's denoised pictures against its noisy ones and a long
+/// accumulation, in `target/bake_test/denoise/`, with the times they take.
+/// Needs the `oidn` folder.
+#[test]
+#[ignore]
+fn denoise_path_trace() {
+    use crate::raytrace::RtSettings;
+    require_oidn();
+
+    let (mesh, rs, engine) = denoise_scene();
+    let engines = [&engine];
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/bake_test/denoise");
+    std::fs::create_dir_all(&dir).unwrap();
+    let save = |name: &str, size: [u32; 2], data: &[u8]| {
+        image::save_buffer(dir.join(format!("{name}.png")), data, size[0], size[1], image::ExtendedColorType::Rgba8).unwrap();
+    };
+    let mut t = Traced::new(&mesh, rs);
+    let cam = OrbitCam { yaw: 0.6, pitch: 0.3, dist: 3.0, ..Default::default() };
+    let size = [960u32, 640u32];
+    let off = |n| RtSettings { max_samples: n, denoise: false, ..Default::default() };
+    let on = |n| RtSettings { max_samples: n, denoise: true, ..Default::default() };
+
+    assert!(t.rt.denoise_status(&t.ctx).is_ok());
+    t.finish(size, &engines, &cam, &off(1024), false);
+    let reference = t.image();
+    save("reference", size, &reference);
+    println!("  reference mean {:?}", mean(&reference));
+    for n in [1, 4, 16, 64, 128, 256, 512] {
+        t.restart(size, &engines, &cam, &off(n));
+        t.finish(size, &engines, &cam, &off(n), false);
+        let noisy = t.image();
+        t.restart(size, &engines, &cam, &on(n));
+        t.finish(size, &engines, &cam, &on(n), false);
+        let samples = t.rt.test_denoised().expect("the denoiser ran (is the oidn folder there?)");
+        let clean = t.image();
+        save(&format!("noisy_{n}"), size, &noisy);
+        save(&format!("denoised_{n}"), size, &clean);
+        println!("  {n:>3} spp (denoised at {samples}): error noisy {:.2}, denoised {:.2}; mean {:?}", rmse(&noisy, &reference), rmse(&clean, &reference), mean(&clean));
+        assert!(n > 16 || rmse(&clean, &reference) < rmse(&noisy, &reference), "denoising {n} samples helps");
+        let shift = (0..3).map(|i| (mean(&clean)[i] - mean(&reference)[i]).abs()).fold(0.0, f64::max);
+        assert!(shift < 2.0, "no color shift: {shift:.2}");
+    }
+
+}
+
+/// Times at a large view, changes with a denoise job in flight, and a
+/// missing `oidn` folder.
+#[test]
+#[ignore]
+fn denoise_behaviour() {
+    use crate::raytrace::RtSettings;
+    require_oidn();
+
+    let (mesh, rs, engine) = denoise_scene();
+    let engines = [&engine];
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/bake_test/denoise");
+    std::fs::create_dir_all(&dir).unwrap();
+    let save = |name: &str, size: [u32; 2], data: &[u8]| {
+        image::save_buffer(dir.join(format!("{name}.png")), data, size[0], size[1], image::ExtendedColorType::Rgba8).unwrap();
+    };
+    let mut t = Traced::new(&mesh, rs);
+    assert!(t.rt.denoise_status(&t.ctx).is_ok());
+    let cam = OrbitCam { yaw: 0.6, pitch: 0.3, dist: 3.0, ..Default::default() };
+    let size = [960u32, 640u32];
+    let off = |n| RtSettings { max_samples: n, denoise: false, ..Default::default() };
+    let on = |n| RtSettings { max_samples: n, denoise: true, ..Default::default() };
+
+    // A large view: the time to a clean picture and to the finished one.
+    let big = [1600u32, 900u32];
+    // "before" is one sample per frame without denoising; "on again" has the
+    // filter for this size built already.
+    for (name, settings) in [("before", off(512)), ("off", off(512)), ("on", on(512)), ("on again", on(512))] {
+        if name == "before" {
+            t.rt.test_one_per_frame();
+        } else if name == "off" {
+            t.rt = Traced::new(&mesh, t.rs.clone()).rt;
+            assert!(t.rt.denoise_status(&t.ctx).is_ok());
+        }
+        t.restart(big, &engines, &cam, &settings);
+        let run = t.finish(big, &engines, &cam, &settings, true);
+        println!("  1600x900 denoise {name}: clean after {:?} s, finished after {:.2} s, {} frames, {} spp", run.clean, run.done, run.frames, t.rt.samples);
+        save(&format!("large_{name}"), big, &t.image());
+    }
+
+    // The view changes and the window resizes while a job is in flight.
+    let settings = on(64);
+    let turned = OrbitCam { yaw: 2.4, ..cam };
+    for (next_cam, next_size) in [(turned, size), (turned, [800u32, 600u32])] {
+        t.restart(size, &engines, &cam, &settings);
+        t.until(size, &engines, &cam, &settings, "denoise job", |rt| rt.test_job());
+        t.frame(next_size, &engines, &next_cam, &settings);
+        assert!(t.rt.picture().is_some() && t.rt.test_denoised().is_none(), "the old picture stays until there is a new one");
+        t.finish(next_size, &engines, &next_cam, &settings, false);
+        let after = t.image();
+        t.restart(next_size, &engines, &next_cam, &settings);
+        t.finish(next_size, &engines, &next_cam, &settings, false);
+        let error = rmse(&after, &t.image());
+        println!("  change with a job in flight, {next_size:?}: {error:.2} from an undisturbed render");
+        assert!(error < 2.0);
+        save(&format!("changed_{}", next_size[0]), next_size, &after);
+    }
+
+    // Without the folder: the noisy picture, as before.
+    t.restart(size, &engines, &cam, &off(16));
+    t.finish(size, &engines, &cam, &off(16), false);
+    let noisy = t.image();
+    let rs = t.rs.clone();
+    let mut bare = Traced::new(&mesh, rs);
+    bare.rt.denoise_dir = Some(dir.join("no such folder"));
+    let settings = on(16);
+    bare.finish(size, &engines, &cam, &settings, false);
+    let problem = bare.rt.denoise_status(&bare.ctx).expect_err("says why");
+    println!("  without the folder: {problem}");
+    assert!(bare.rt.picture().is_some() && bare.rt.test_denoised().is_none());
+    assert_eq!(bare.rt.samples, 16);
+    assert!(rmse(&bare.image(), &noisy) < 0.01, "the same picture as denoise off");
+}
+
+/// Denoised path tracing of two texture sets.
+#[test]
+#[ignore]
+fn denoise_texture_sets() {
+    use crate::engine::{FillParams, MatValues};
+    use crate::raytrace::RtSettings;
+    require_oidn();
+
+    let mesh = crate::mesh::set_tests::split_plane();
+    let rs = timed_render_state();
+    let gpu_mesh = GpuMesh::new(&rs.device, &mesh);
+    let res = 512;
+    let mut left = Engine::new(&rs, &gpu_mesh, (mesh.bounds_min, mesh.bounds_max), res);
+    left.set_triangles(mesh.sets[0].index_range(), &gpu_mesh).expect("uv maps");
+    let mut right = left.try_sibling(&gpu_mesh, mesh.sets[1].index_range(), res).expect("texture set");
+    let mut undo = crate::undo::UndoStack::default();
+    let gold = MatValues { color: [0.9, 0.65, 0.2], metal: 1.0, rough: 0.15, ..Default::default() };
+    let blue = MatValues { color: [0.05, 0.1, 0.9], rough: 0.7, ..Default::default() };
+    left.add_fill_layer(0, None, "Gold".into(), FillParams { mat: gold, ..Default::default() }, &mut undo);
+    right.add_fill_layer(0, None, "Blue".into(), FillParams { mat: blue, ..Default::default() }, &mut undo);
+    left.composite();
+    right.composite();
+
+    let mut t = Traced::new(&mesh, rs);
+    let cam = OrbitCam { pitch: 0.7, dist: 3.2, ..Default::default() };
+    let size = [640u32, 480u32];
+    let engines = [&left, &right];
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/bake_test/denoise");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut images = Vec::new();
+    for (name, samples, denoise) in [("sets_reference", 1024, false), ("sets_noisy_8", 8, false), ("sets_denoised_8", 8, true)] {
+        let settings = RtSettings { max_samples: samples, denoise, ..Default::default() };
+        t.restart(size, &engines, &cam, &settings);
+        t.finish(size, &engines, &cam, &settings, false);
+        let image = t.image();
+        image::save_buffer(dir.join(format!("{name}.png")), &image, size[0], size[1], image::ExtendedColorType::Rgba8).unwrap();
+        images.push(image);
+    }
+    let (noisy, clean) = (rmse(&images[1], &images[0]), rmse(&images[2], &images[0]));
+    println!("  two sets, 8 spp: error noisy {noisy:.2}, denoised {clean:.2}");
+    assert!(clean < noisy);
+}
+
+/// How long one 1600x900 denoise takes on each device.
+#[test]
+#[ignore]
+fn denoise_timing() {
+    use crate::denoise::{DEVICE_CPU, DEVICE_CUDA, Oidn, QUALITY_BALANCED, QUALITY_HIGH, find_dir};
+    let dir = find_dir().expect("the oidn folder");
+    let size = [1600usize, 900];
+    let n = size[0] * size[1] * 3;
+    let noise: Vec<f32> = (0..n).map(|i| (i.wrapping_mul(2654435761) >> 12 & 1023) as f32 / 1023.0).collect();
+    for kind in [DEVICE_CUDA, DEVICE_CPU] {
+        let start = std::time::Instant::now();
+        let mut oidn = match Oidn::load(&dir, &[kind]) {
+            Ok(o) => o,
+            Err(e) => {
+                println!("  device {kind}: {e}");
+                continue;
+            }
+        };
+        println!("  {} loaded in {:.0} ms", oidn.name(), start.elapsed().as_secs_f32() * 1000.0);
+        for quality in [QUALITY_HIGH, QUALITY_BALANCED] {
+            let times: Vec<String> = (0..4)
+                .map(|_| {
+                    let start = std::time::Instant::now();
+                    oidn.denoise(size, &noise, &noise, &noise, quality).expect("denoises");
+                    format!("{:.0}", start.elapsed().as_secs_f32() * 1000.0)
+                })
+                .collect();
+            println!("    quality {quality}: {} ms (the first builds the filter)", times.join(", "));
+        }
+    }
+}
+
+/// The app itself shows the denoised path-traced view, in
+/// `target/bake_test/denoise/app.png`.
+#[test]
+#[ignore]
+fn denoise_in_the_app() {
+    use crate::app::PainterApp;
+    require_oidn();
+    let mut setup = egui_wgpu::WgpuSetupCreateNew::without_display_handle();
+    setup.device_descriptor = Arc::new(|adapter| wgpu::DeviceDescriptor {
+        label: Some("ui test device"),
+        required_limits: adapter.limits(),
+        required_features: adapter.features() & wgpu::Features::TIMESTAMP_QUERY,
+        ..Default::default()
+    });
+    let mut harness = egui_kittest::Harness::builder()
+        .with_size([1600.0, 1000.0])
+        .with_pixels_per_point(1.0)
+        .with_accessibility_check(false)
+        .wgpu_setup(egui_wgpu::WgpuSetup::CreateNew(setup))
+        .build_eframe(|cc| PainterApp::new(cc).expect("app starts"));
+    harness.run_steps(4);
+    harness.state_mut().test_close_dialogs();
+    harness.state_mut().test_close_welcome();
+    harness.state_mut().test_ray_trace(true);
+    let start = std::time::Instant::now();
+    loop {
+        harness.run_steps(1);
+        if harness.state().test_ray_trace_done() {
+            break;
+        }
+        assert!(start.elapsed().as_secs() < 60, "the preview finishes");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    harness.run_steps(2);
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/bake_test/denoise");
+    std::fs::create_dir_all(&dir).unwrap();
+    harness.render().expect("renders").save(dir.join("app.png")).unwrap();
+}
+
+/// Wheel notches in the app, paced like a 60 Hz window: the frames that show
+/// no path-traced picture and the time until it is finished again.
+#[test]
+#[ignore]
+fn denoise_app_zoom() {
+    use crate::app::PainterApp;
+    require_oidn();
+    let mut setup = egui_wgpu::WgpuSetupCreateNew::without_display_handle();
+    setup.device_descriptor = Arc::new(|adapter| wgpu::DeviceDescriptor {
+        label: Some("ui test device"),
+        required_limits: adapter.limits(),
+        required_features: adapter.features() & wgpu::Features::TIMESTAMP_QUERY,
+        ..Default::default()
+    });
+    let mut harness = egui_kittest::Harness::builder()
+        .with_size([1600.0, 1000.0])
+        .with_pixels_per_point(1.0)
+        .with_accessibility_check(false)
+        .wgpu_setup(egui_wgpu::WgpuSetup::CreateNew(setup))
+        .build_eframe(|cc| PainterApp::new(cc).expect("app starts"));
+    harness.run_steps(4);
+    harness.state_mut().test_close_dialogs();
+    harness.state_mut().test_close_welcome();
+    harness.state_mut().test_ray_trace(true);
+    let paced = |harness: &mut egui_kittest::Harness<PainterApp>| {
+        let began = std::time::Instant::now();
+        harness.step();
+        std::thread::sleep(std::time::Duration::from_secs_f32(1.0 / 60.0).saturating_sub(began.elapsed()));
+    };
+    let start = std::time::Instant::now();
+    while !harness.state().test_ray_trace_done() {
+        paced(&mut harness);
+        assert!(start.elapsed().as_secs() < 60, "the preview finishes");
+    }
+    harness.event(egui::Event::PointerMoved(egui::pos2(350.0, 450.0)));
+    paced(&mut harness);
+    paced(&mut harness);
+    harness.render().expect("renders").save(Path::new(env!("CARGO_MANIFEST_DIR")).join("target/bake_test/denoise/app_zoom.png")).unwrap();
+    for (notches, every) in [(1, 0), (6, 12)] {
+        let start = std::time::Instant::now();
+        let (mut frames, mut missing, mut sent, mut stopped, mut back) = (0, 0, 0, None, None);
+        loop {
+            if sent < notches && frames >= sent * every {
+                let delta = egui::vec2(0.0, if sent % 2 == 0 { 1.0 } else { -1.0 });
+                harness.event(egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta, phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Unknown, modifiers: egui::Modifiers::NONE });
+                sent += 1;
+                if sent == notches {
+                    stopped = Some(std::time::Instant::now());
+                }
+            }
+            paced(&mut harness);
+            frames += 1;
+            if !harness.state().test_ray_trace_shown() {
+                missing += 1;
+                back = None;
+            } else if back.is_none() {
+                back = stopped.map(|s| s.elapsed().as_secs_f32());
+            }
+            if sent == notches && harness.state().test_ray_trace_done() {
+                break;
+            }
+            assert!(start.elapsed().as_secs() < 60, "the preview finishes");
+        }
+        let stopped = stopped.expect("all notches sent");
+        println!("  camera distance {:.2}", harness.state().test_camera().2);
+        println!(
+            "  {notches} notch(es): {missing} of {frames} frames without a path-traced picture; after the last notch it is back after {back:?} s, finished after {:.2} s",
+            stopped.elapsed().as_secs_f32()
+        );
+    }
+}
+
+/// What a stretch of 60 Hz frames showed.
+#[derive(Default)]
+struct Motion {
+    frames: u32,
+    pictures: u32,
+    age_sum: u64,
+    worst_age: u64,
+    worst_gap: u32,
+    gap: u32,
+    work_sum: f32,
+    worst_work: f32,
+    size: [u32; 2],
+    last: Option<u64>,
+    seconds: f32,
+}
+
+impl Motion {
+    /// Renders one paced frame of a moving view and asserts it shows a picture.
+    fn frame(&mut self, t: &mut Traced, size: [u32; 2], engines: &[&Engine], cam: &OrbitCam, settings: &crate::raytrace::RtSettings) {
+        let began = std::time::Instant::now();
+        t.frame(size, engines, cam, settings);
+        let work = began.elapsed().as_secs_f32();
+        std::thread::sleep(std::time::Duration::from_secs_f32(1.0 / 60.0).saturating_sub(began.elapsed()));
+        self.frames += 1;
+        self.seconds += began.elapsed().as_secs_f32();
+        self.work_sum += work;
+        self.worst_work = self.worst_work.max(work);
+        assert!(t.rt.picture().is_some(), "frame {} of the motion shows no path-traced picture", self.frames);
+        self.gap += 1;
+        if let Some((view, age, picture)) = t.rt.test_shown() {
+            self.age_sum += age;
+            self.worst_age = self.worst_age.max(age);
+            self.size = picture;
+            if self.last != Some(view) {
+                self.last = Some(view);
+                self.pictures += 1;
+                self.gap = 0;
+            }
+        }
+        self.worst_gap = self.worst_gap.max(self.gap);
+    }
+
+    fn report(&self, what: &str) {
+        let n = self.frames as f32;
+        println!(
+            "  {what}: {:.1} pictures/s at {:?}, {:.1} view changes behind on average (worst {}), longest wait {} frames; frame work {:.1} ms (worst {:.1})",
+            self.pictures as f32 / self.seconds,
+            self.size,
+            self.age_sum as f32 / n,
+            self.worst_age,
+            self.worst_gap,
+            self.work_sum / n * 1000.0,
+            self.worst_work * 1000.0
+        );
+    }
+}
+
+/// Frames after the motion until a full size picture and until the finished one.
+fn settle(t: &mut Traced, size: [u32; 2], engines: &[&Engine], cam: &OrbitCam, settings: &crate::raytrace::RtSettings) -> (f32, f32) {
+    let start = std::time::Instant::now();
+    let mut full = None;
+    loop {
+        let began = std::time::Instant::now();
+        let more = t.frame(size, engines, cam, settings);
+        assert!(t.rt.picture().is_some(), "a picture while settling");
+        if full.is_none() && t.rt.test_denoised().is_some() && t.rt.test_shown().is_some_and(|(.., s)| s == size) {
+            full = Some(start.elapsed().as_secs_f32());
+        }
+        if !more {
+            return (full.unwrap_or(f32::NAN), start.elapsed().as_secs_f32());
+        }
+        assert!(start.elapsed().as_secs() < 60, "the path tracer finishes");
+        std::thread::sleep(std::time::Duration::from_secs_f32(1.0 / 60.0).saturating_sub(began.elapsed()));
+    }
+}
+
+/// An image scaled to 400 pixels wide.
+fn strip_cell(t: &Traced) -> image::RgbaImage {
+    let display = t.rt.test_display();
+    let image = image::RgbaImage::from_raw(display.width, display.height, t.image()).expect("image");
+    image::imageops::resize(&image, 400, 400 * display.height / display.width, image::imageops::FilterType::Triangle)
+}
+
+fn save_strip(path: &Path, cells: &[image::RgbaImage]) {
+    let (w, h) = cells[0].dimensions();
+    let rows = cells.len().div_ceil(4) as u32;
+    let mut strip = image::RgbaImage::from_pixel(4 * (w + 4), rows * (h + 4), image::Rgba([255, 0, 255, 255]));
+    for (i, cell) in cells.iter().enumerate() {
+        image::imageops::replace(&mut strip, cell, (i as u32 % 4 * (w + 4)) as i64, (i as u32 / 4 * (h + 4)) as i64);
+    }
+    strip.save(path).unwrap();
+}
+
+/// An orbit and a wheel zoom at 60 Hz: every frame shows a path-traced
+/// picture, and a full size one follows when the view rests. Images of
+/// consecutive frames go to `target/bake_test/denoise/motion_*.png`.
+#[test]
+#[ignore]
+fn denoise_motion() {
+    use crate::raytrace::RtSettings;
+    require_oidn();
+
+    let (mesh, rs, engine) = denoise_scene();
+    let engines = [&engine];
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/bake_test/denoise");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut t = Traced::new(&mesh, rs);
+    assert!(t.rt.denoise_status(&t.ctx).is_ok());
+    let settings = RtSettings { enabled: true, ..Default::default() };
+    let start = OrbitCam { yaw: 0.6, pitch: 0.3, dist: 3.0, ..Default::default() };
+
+    for size in [[750u32, 430u32], [1600, 900]] {
+        let mut cam = start;
+        t.finish(size, &engines, &cam, &settings, true);
+        let mut orbit = Motion::default();
+        for _ in 0..120 {
+            cam.yaw += 0.015;
+            orbit.frame(&mut t, size, &engines, &cam, &settings);
+        }
+        orbit.report(&format!("{size:?} orbit"));
+        let (full, done) = settle(&mut t, size, &engines, &cam, &settings);
+        println!("    after the orbit: full size after {full:.2} s, finished after {done:.2} s");
+        assert!(full < 1.0);
+
+        // Wheel notches a fifth of a second apart.
+        let mut zoom = Motion::default();
+        for i in 0..72 {
+            if i % 12 == 0 {
+                cam.dist *= 1.0 / 1.2;
+            }
+            zoom.frame(&mut t, size, &engines, &cam, &settings);
+        }
+        zoom.report(&format!("{size:?} wheel"));
+        let (full, done) = settle(&mut t, size, &engines, &cam, &settings);
+        println!("    after the wheel: full size after {full:.2} s, finished after {done:.2} s");
+        assert!(full < 1.0);
+    }
+
+    // Consecutive frames of one notch, then the resting view.
+    let size = [1600u32, 900u32];
+    let mut cam = start;
+    t.finish(size, &engines, &cam, &settings, true);
+    let mut cells = vec![strip_cell(&t)];
+    let mut motion = Motion::default();
+    for i in 0..10 {
+        // A zoom that moves for four frames, out then holds.
+        if i < 4 {
+            cam.dist *= 1.08;
+        }
+        motion.frame(&mut t, size, &engines, &cam, &settings);
+        cells.push(strip_cell(&t));
+    }
+    let preview = cells.last().unwrap().clone();
+    settle(&mut t, size, &engines, &cam, &settings);
+    cells.push(strip_cell(&t));
+    save_strip(&dir.join("motion_zoom.png"), &cells);
+
+    // No jump between the small picture of a view and its finished one.
+    t.restart(size, &engines, &cam, &settings);
+    t.frame(size, &engines, &cam, &settings);
+    t.until(size, &engines, &cam, &settings, "small denoised picture", |rt| rt.test_denoised().is_some());
+    let small = strip_cell(&t);
+    settle(&mut t, size, &engines, &cam, &settings);
+    let finished = strip_cell(&t);
+    let shift = (0..3).map(|i| (mean(&small)[i] - mean(&finished)[i]).abs()).fold(0.0, f64::max);
+    println!("  small picture against finished: mean shift {shift:.2}, error {:.2}", rmse(&small, &finished));
+    assert!(shift < 2.0);
+    save_strip(&dir.join("motion_stop.png"), &[small, preview, finished]);
+
+    // Resizing the panel every frame keeps a picture up.
+    let mut resize = Motion::default();
+    for i in 0..30 {
+        resize.frame(&mut t, [1000 + i * 8, 700], &engines, &cam, &settings);
+    }
+    resize.report("resizing");
+
+    // After a stroke the old picture is gone, and a new one is there fast.
+    settle(&mut t, size, &engines, &cam, &settings);
+    t.rt.hide();
+    assert!(t.rt.picture().is_none());
+    let began = std::time::Instant::now();
+    let mut frames = 0;
+    while t.rt.picture().is_none() {
+        assert!(frames < 100, "no picture after a stroke");
+        t.frame(size, &engines, &cam, &settings);
+        frames += 1;
+        std::thread::sleep(std::time::Duration::from_millis(16));
+    }
+    println!("  after a stroke: back after {frames} frames, {:.2} s", began.elapsed().as_secs_f32());
+
+    // Denoising off: the plain path-traced picture, in every frame.
+    let off = RtSettings { denoise: false, enabled: true, ..Default::default() };
+    t.frame(size, &engines, &cam, &off);
+    let mut plain = Motion::default();
+    for _ in 0..30 {
+        cam.yaw += 0.02;
+        plain.frame(&mut t, size, &engines, &cam, &off);
+    }
+    plain.report("denoise off");
+
+    // Denoising on the CPU.
+    let mut slow = Traced::new(&mesh, t.rs.clone());
+    slow.rt.denoise_devices = &[crate::denoise::DEVICE_CPU];
+    let size = [750u32, 430u32];
+    slow.finish(size, &engines, &cam, &settings, true);
+    let device = slow.rt.denoise_status(&slow.ctx).expect("loads");
+    assert!(device.ends_with("(CPU)"), "{device}");
+    let mut orbit = Motion::default();
+    for _ in 0..90 {
+        cam.yaw += 0.015;
+        orbit.frame(&mut slow, size, &engines, &cam, &settings);
+    }
+    orbit.report("CPU orbit");
+    let (full, done) = settle(&mut slow, size, &engines, &cam, &settings);
+    println!("    CPU: full size after {full:.2} s, finished after {done:.2} s");
+}
+
+/// A denoiser that fails: the device is made anew, then the CPU takes over,
+/// and at last the plain path-traced picture is shown and finishes.
+#[test]
+#[ignore]
+fn denoise_failing() {
+    use crate::denoise::{FAIL_DENOISES, FAIL_READBACKS};
+    use crate::raytrace::RtSettings;
+    use std::sync::atomic::Ordering;
+
+    require_oidn();
+    let (mesh, rs, engine) = denoise_scene();
+    let engines = [&engine];
+    let cam = OrbitCam { yaw: 0.6, pitch: 0.3, dist: 3.0, ..Default::default() };
+    let size = [640u32, 480u32];
+    let settings = RtSettings { max_samples: 64, ..Default::default() };
+    for (what, denoises, readbacks) in
+        [("one failure", 1, 0), ("the GPU keeps failing", 2, 0), ("every device fails", u32::MAX, 0), ("one lost readback", 0, 1), ("every readback fails", 0, u32::MAX)]
+    {
+        FAIL_DENOISES.store(denoises, Ordering::Relaxed);
+        FAIL_READBACKS.store(readbacks, Ordering::Relaxed);
+        let mut t = Traced::new(&mesh, rs.clone());
+        let run = t.finish(size, &engines, &cam, &settings, true);
+        let status = t.rt.denoise_status(&t.ctx);
+        println!("  {what}: finished after {} frames, {:.2} s; {status:?}", run.frames, run.done);
+        assert!(run.frames < 600, "{what}: {} frames", run.frames);
+        assert!(t.rt.picture().is_some(), "{what}: a picture");
+        assert_eq!(t.rt.samples, 64, "{what}");
+        for _ in 0..10 {
+            assert!(!t.frame(size, &engines, &cam, &settings), "{what}: stays finished");
+        }
+        assert!(!t.rt.test_job(), "{what}: no more jobs");
+        let given_up = denoises == u32::MAX || readbacks == u32::MAX;
+        assert_eq!(status.is_err(), given_up, "{what}");
+        assert_eq!(t.rt.test_denoised().is_none(), given_up, "{what}");
+        if denoises == 2 {
+            assert!(status.is_ok_and(|s| s.ends_with("(CPU)")), "{what}");
+        }
+    }
+    FAIL_DENOISES.store(0, Ordering::Relaxed);
+    FAIL_READBACKS.store(0, Ordering::Relaxed);
+}
+
+/// A box with hard edges, one UV cell per face: +Z is the first.
+fn skew_box() -> Mesh {
+    use glam::Vec2;
+    let faces = [
+        (Vec3::Z, Vec3::X, Vec3::Y),
+        (Vec3::X, -Vec3::Z, Vec3::Y),
+        (-Vec3::Z, -Vec3::X, Vec3::Y),
+        (-Vec3::X, Vec3::Z, Vec3::Y),
+        (Vec3::Y, Vec3::X, -Vec3::Z),
+        (-Vec3::Y, Vec3::X, Vec3::Z),
+    ];
+    let (mut pos, mut nrm, mut uv, mut idx) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for (f, (n, u, v)) in faces.iter().enumerate() {
+        let base = pos.len() as u32;
+        for (a, b) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+            pos.push(*n + *u * a + *v * b);
+            nrm.push(*n);
+            uv.push(Vec2::new(((f % 3) as f32 + 0.5 + a * 0.4) / 3.0, ((f / 3) as f32 + 0.5 + b * 0.4) / 2.0));
+        }
+        idx.extend([0, 1, 2, 0, 2, 3].map(|i| base + i));
+    }
+    Mesh::from_parts("Skew Box".into(), pos, Some(nrm), uv, idx)
+}
+
+/// Writes `tris` over `pos` (normalized space of `low`) as an OBJ in the
+/// original units.
+fn skew_obj(path: &Path, low: &Mesh, pos: &[Vec3], tris: &[[usize; 3]]) {
+    let mut s = String::new();
+    for p in pos {
+        let p = *p / low.scale + low.center;
+        s.push_str(&format!("v {} {} {}\n", p.x, p.y, p.z));
+    }
+    for t in tris {
+        s.push_str(&format!("f {} {} {}\n", t[0] + 1, t[1] + 1, t[2] + 1));
+    }
+    std::fs::write(path, s).unwrap();
+}
+
+/// The box with cylinders standing `height` off its +Z face, centred at `at`.
+fn skew_high(path: &Path, low: &Mesh, at: &[glam::Vec2], radius: f32, height: f32) {
+    let h = low.bounds_max.x;
+    let mut pos: Vec<Vec3> = low.vertices.iter().map(|v| Vec3::from_array(v.pos)).collect();
+    let mut tris: Vec<[usize; 3]> = low.indices.chunks_exact(3).map(|t| [t[0] as usize, t[1] as usize, t[2] as usize]).collect();
+    const SIDES: usize = 48;
+    for at in at {
+        let base = pos.len();
+        for z in [h, h + height] {
+            for k in 0..SIDES {
+                let a = k as f32 / SIDES as f32 * std::f32::consts::TAU;
+                pos.push(Vec3::new(at.x + radius * a.cos(), at.y + radius * a.sin(), z));
+            }
+        }
+        let top = pos.len();
+        pos.push(Vec3::new(at.x, at.y, h + height));
+        for k in 0..SIDES {
+            let j = (k + 1) % SIDES;
+            let (a, b, c, d) = (base + k, base + j, base + SIDES + k, base + SIDES + j);
+            tris.extend([[a, b, d], [a, d, c], [c, d, top]]);
+        }
+    }
+    skew_obj(path, low, &pos, &tris);
+}
+
+/// Skew painting: with averaged directions a cylinder near a box edge bakes
+/// shifted and slanted; with full skew (painted or a loaded cage) it lands
+/// where it stands. Unskewed faces are untouched. Images go to
+/// `target/bake_test/skew_*.png`.
+#[test]
+#[ignore]
+fn skew_straightens_a_cylinder_near_an_edge() {
+    use crate::skew::{SKEW_RES, SkewMask, auto_masks, mesh_key};
+    let (_, _, device, queue) = gpu_with_adapter();
+    let low = skew_box();
+    let gpu_mesh = GpuMesh::new(&device, &low);
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/bake_test");
+    std::fs::create_dir_all(&dir).unwrap();
+    let h = low.bounds_max.x;
+    let (at, radius, height, front) = (0.6 * h, 0.1 * h, 0.2 * h, 0.25 * h);
+    let high = dir.join("skew_high.obj");
+    skew_high(&high, &low, &[glam::Vec2::new(at, 0.0)], radius, height);
+    let base = BakeSettings { high_poly: Some(high), front, rear: front, ..Default::default() };
+    let res = 512u32;
+    let height_map = &MAPS[MAPS.iter().position(|m| m.name == "Height").unwrap()];
+    let normal_map = &MAPS[MAPS.iter().position(|m| m.name == "Normal").unwrap()];
+    let bake = |settings: &BakeSettings| {
+        let (maps, _, _) = run_bake(&device, &queue, &low, &gpu_mesh, settings, res);
+        maps.maps.iter().map(|t| read_texture(&device, &queue, t)).collect::<Vec<_>>()
+    };
+    // The cylinder top's centre on face +Z, its distance from where it
+    // really stands (texels), and the face's texels.
+    let measure = |maps: &[Vec<u8>], name: &str| {
+        let data = &maps[height_map.tex];
+        let bytes = data.len() / (res * res) as usize;
+        let value = |x: u32, y: u32| {
+            let i = ((y * res + x) as usize) * bytes;
+            if bytes == 8 {
+                let k = i + height_map.comp * 2;
+                let h = u16::from_le_bytes([data[k], data[k + 1]]);
+                let (s, e, m) = (h >> 15, (h >> 10) & 31, h & 1023);
+                let v = if e == 0 { m as f32 * 2f32.powi(-24) } else { (1.0 + m as f32 / 1024.0) * 2f32.powi(e as i32 - 15) };
+                if s == 1 { -v } else { v }
+            } else {
+                data[i + height_map.comp] as f32 / 255.0
+            }
+        };
+        let texel = |a: f32, cell: f32| (((0.5 + a * 0.4) / cell) * res as f32) as u32;
+        let (xs, ys) = (texel(-0.97, 3.0)..texel(0.97, 3.0), texel(-0.97, 2.0)..texel(0.97, 2.0));
+        let face: Vec<(u32, u32, f32)> = ys.flat_map(|y| xs.clone().map(move |x| (x, y))).map(|(x, y)| (x, y, value(x, y))).collect();
+        let flat = value(res / 6, res / 4);
+        let top = face.iter().fold(flat, |m, t| m.max(t.2));
+        let cut = flat + (top - flat) * 0.9;
+        let hot: Vec<_> = face.iter().filter(|t| t.2 > cut).collect();
+        assert!(hot.len() > 100, "{name}: the cylinder is in the height map ({})", hot.len());
+        let cx = hot.iter().map(|t| t.0 as f32 + 0.5).sum::<f32>() / hot.len() as f32;
+        let cy = hot.iter().map(|t| t.1 as f32 + 0.5).sum::<f32>() / hot.len() as f32;
+        let want = glam::Vec2::new((0.5 + at / h * 0.4) / 3.0 * res as f32, 0.5 / 2.0 * res as f32);
+        let off = glam::Vec2::new(cx, cy).distance(want);
+        println!("  {name}: cylinder centre {off:.2} texels from where it stands ({} texels of its top)", hot.len());
+        // The normal map of the face, for looking at.
+        let n = &maps[normal_map.tex];
+        let step = n.len() / (res * res) as usize;
+        let png: Vec<u8> = (0..(res * res) as usize)
+            .flat_map(|i| {
+                let c = |k: usize| {
+                    let at = i * step + (normal_map.comp + k) * if step == 8 { 2 } else { 1 };
+                    if step == 8 {
+                        let h = u16::from_le_bytes([n[at], n[at + 1]]);
+                        let (s, e, m) = (h >> 15, (h >> 10) & 31, h & 1023);
+                        let v = if e == 0 { m as f32 * 2f32.powi(-24) } else { (1.0 + m as f32 / 1024.0) * 2f32.powi(e as i32 - 15) };
+                        if s == 1 { -v } else { v }
+                    } else {
+                        n[at] as f32 / 255.0
+                    }
+                };
+                let (x, y) = (c(0), c(1));
+                let z = (1.0 - x * x - y * y).max(0.0).sqrt();
+                [x, y, z].map(|v| ((v * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0) as u8)
+            })
+            .collect();
+        image::save_buffer(dir.join(format!("skew_{name}.png")), &png, res, res, image::ExtendedColorType::Rgb8).unwrap();
+        off
+    };
+    let with = |data: Vec<u8>| {
+        let mut s = base.clone();
+        s.skew.insert(0, Arc::new(SkewMask::new(data, mesh_key(&low)).unwrap()));
+        s
+    };
+    let n = SKEW_RES as usize;
+
+    let plain = bake(&base);
+    let averaged = measure(&plain, "averaged");
+    let full = measure(&bake(&with(vec![255; n * n])), "full");
+    let auto = BakeSettings { skew: auto_masks(&low, base.hard_edge_angle, front), ..base.clone() };
+    let automatic = measure(&bake(&auto), "auto");
+    assert!(averaged > 5.0, "averaged directions lean ({averaged:.2})");
+    assert!(full < 1.0, "full skew stands the cylinder up ({full:.2})");
+    assert!(automatic < 1.0, "Auto reaches the cylinder ({automatic:.2})");
+
+    // Skew painted on another face only goes through the skewed shader path
+    // and leaves +Z exactly as it was.
+    let mut other = vec![0u8; n * n];
+    for y in 0..n / 2 {
+        other[y * n + n / 3..y * n + n * 2 / 3].fill(255);
+    }
+    let other = bake(&with(other));
+    // +Z's island (not the gutter, which the painted face's padding can reach).
+    let island = |cell: f32, a: f32| ((0.5 + a * 0.4) / cell * res as f32) as usize;
+    for (t, (a, b)) in plain.iter().zip(&other).enumerate() {
+        let bytes = a.len() / (res * res) as usize;
+        for y in island(2.0, -0.99)..island(2.0, 0.99) {
+            let at = y * res as usize;
+            let row = (at + island(3.0, -0.99)) * bytes..(at + island(3.0, 0.99)) * bytes;
+            assert!(a[row.clone()] == b[row], "map {t}, row {y}: unpainted texels changed");
+        }
+    }
+
+    // A loaded cage skews the same way.
+    let cage = dir.join("skew_cage.obj");
+    let pos: Vec<Vec3> = crate::cage::projection_dirs(&low, true)
+        .iter()
+        .zip(&low.vertices)
+        // Along a corner's diagonal: far enough that the faces sit `front` out,
+        // clear of the cylinder.
+        .map(|(d, v)| Vec3::from_array(v.pos) + *d * front * 3f32.sqrt())
+        .collect();
+    let tris: Vec<[usize; 3]> = low.indices.chunks_exact(3).map(|t| [t[0] as usize, t[1] as usize, t[2] as usize]).collect();
+    skew_obj(&cage, &low, &pos, &tris);
+    let mut caged = with(vec![255; n * n]);
+    caged.cage = Some(cage.clone());
+    let straight = measure(&bake(&caged), "cage_full");
+    caged.skew.clear();
+    let leaning = measure(&bake(&caged), "cage");
+    assert!(leaning > 5.0 && straight < 1.0, "cage file: {leaning:.2} -> {straight:.2}");
+}
+
+/// The bake window's skew tools, offscreen with real input: the brush paints
+/// the face under it, Shift+drag clears, Auto skew fills the flat faces, a
+/// saved project brings the paint back, and only one bake brush is on at a
+/// time. Frames go to `target/bake_test/ui/skew_*.png`.
+#[test]
+#[ignore]
+fn skew_brush_paints_and_saves() {
+    use crate::app::PainterApp;
+    use egui_kittest::kittest::Queryable;
+    let mut setup = egui_wgpu::WgpuSetupCreateNew::without_display_handle();
+    setup.device_descriptor = Arc::new(|adapter| wgpu::DeviceDescriptor {
+        label: Some("ui test device"),
+        required_limits: adapter.limits(),
+        ..Default::default()
+    });
+    let mut harness = egui_kittest::Harness::builder()
+        .with_size([1600.0, 1000.0])
+        .with_pixels_per_point(1.0)
+        .with_accessibility_check(false)
+        .wgpu_setup(egui_wgpu::WgpuSetup::CreateNew(setup))
+        .build_eframe(|cc| {
+            // The status bar's separators have no glyph without system fonts (macOS).
+            cc.egui_ctx.set_missing_glyph_policy(egui::epaint::text::MissingGlyphPolicy::Tofu);
+            PainterApp::new(cc).expect("app starts")
+        });
+    harness.run_steps(4);
+    harness.state_mut().test_close_dialogs();
+    let low = skew_box();
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/bake_test/ui");
+    std::fs::create_dir_all(&dir).unwrap();
+    let h = low.bounds_max.x;
+    let high = dir.join("skew_high.obj");
+    skew_high(&high, &low, &[glam::Vec2::new(0.6 * h, 0.0)], 0.1 * h, 0.2 * h);
+    let ctx = harness.ctx.clone();
+    harness.state_mut().test_load_mesh(low, &ctx);
+    harness.state_mut().test_cage_setup(high, 0.25 * h, false);
+    let mut steps = 0;
+    while harness.state().test_cage_missed().is_none() && steps < 20_000 {
+        harness.run_steps(1);
+        steps += 1;
+    }
+    harness.state().test_cage_missed().expect("probed");
+    // The bake window just opened: its first frame only sizes it.
+    harness.run_steps(3);
+
+    harness.get_by_label_contains("Paint cage").click();
+    harness.run_steps(2);
+    harness.get_by_label_contains("Paint skew").click();
+    harness.run_steps(2);
+    assert!(!harness.state().test_cage_brush_on(), "one bake brush at a time");
+    let rect = harness.state().test_view_rect().expect("the 3D view");
+    let at = rect.center();
+    let event = |h: &mut egui_kittest::Harness<'_, PainterApp>, e: egui::Event| h.input_mut().events.push(e);
+    let drag = |harness: &mut egui_kittest::Harness<'_, PainterApp>, modifiers: egui::Modifiers, frames: usize, shot: Option<&str>| {
+        let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers };
+        event(harness, egui::Event::ModifiersChanged(modifiers));
+        event(harness, egui::Event::PointerMoved(at));
+        harness.run_steps(1);
+        event(harness, button(at, true));
+        let mut end = at;
+        for i in 0..frames {
+            end = at + egui::vec2((i % 24) as f32 * 3.0, 0.0);
+            event(harness, egui::Event::ModifiersChanged(modifiers));
+            event(harness, egui::Event::PointerMoved(end));
+            harness.run_steps(1);
+        }
+        if let Some(shot) = shot {
+            harness.render().expect("renders").save(dir.join(shot)).unwrap();
+        }
+        event(harness, button(end, false));
+        harness.run_steps(2);
+        event(harness, egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+        harness.run_steps(1);
+    };
+    drag(&mut harness, egui::Modifiers::NONE, 24, Some("skew_painting.png"));
+    let painted = harness.state().test_skew_max();
+    println!("  skew brush: most skewed texel {painted}");
+    assert!(painted > 200, "dragging painted skew");
+    // The probe catches up once the stroke is over.
+    let mut steps = 0;
+    while !harness.state().test_cage_probe_current() && steps < 20_000 {
+        harness.run_steps(1);
+        steps += 1;
+    }
+    assert!(harness.state().test_cage_probe_current(), "probed with the paint");
+    harness.run_steps(3);
+    harness.render().expect("renders").save(dir.join("skew_painted.png")).unwrap();
+
+    // Saved and opened again, the paint is back.
+    let ctx = harness.ctx.clone();
+    let project = dir.join("skew.mpp");
+    let before = harness.state().test_skew_masks();
+    harness.state_mut().test_save_and_clear_skew(&project);
+    assert_eq!(harness.state().test_skew_max(), 0);
+    harness.state_mut().test_open(&project, &ctx);
+    harness.run_steps(3);
+    assert!(harness.state().test_skew_masks() == before, "the project keeps the skew paint");
+
+    // Ctrl+drag turns back toward averaged, Shift+drag clears.
+    drag(&mut harness, egui::Modifiers::CTRL, 3, None);
+    drag(&mut harness, egui::Modifiers::SHIFT, 90, None);
+    let left = harness.state().test_skew_max();
+    println!("  skew brush: most skewed texel after Shift+drag {left}");
+    assert!(left < 100, "Shift+drag clears ({left})");
+
+    harness.get_by_label_contains("Auto skew").click();
+    harness.run_steps(3);
+    assert_eq!(harness.state().test_skew_max(), 255, "Auto fills the flat faces");
+    let mut steps = 0;
+    while !harness.state().test_cage_probe_current() && steps < 20_000 {
+        harness.run_steps(1);
+        steps += 1;
+    }
+    harness.run_steps(3);
+    harness.render().expect("renders").save(dir.join("skew_auto.png")).unwrap();
+    harness.get_by_label("Reset skew").click();
+    harness.run_steps(2);
+    assert_eq!(harness.state().test_skew_max(), 0, "reset");
+    harness.get_by_label_contains("Paint cage").click();
+    harness.run_steps(2);
+    assert!(harness.state().test_cage_brush_on(), "the cage brush takes over");
+}
+
+/// A smooth-shaded box (one normal per corner) with bolts close to its edges,
+/// against the ideal of rays along the face normal: the share of +Z's texels
+/// whose normal is over 15 degrees off, with averaged directions and with
+/// Auto skew. Normal maps go to `target/bake_test/skew_bolts_*.png`.
+#[test]
+#[ignore]
+fn skew_auto_bolts_near_edges() {
+    use crate::skew::{SKEW_RES, SkewMask, auto_masks, mesh_key};
+    let (_, _, device, queue) = gpu_with_adapter();
+    let mut low = skew_box();
+    for v in &mut low.vertices {
+        v.normal = Vec3::from_array(v.pos).normalize().to_array();
+    }
+    let gpu_mesh = GpuMesh::new(&device, &low);
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/bake_test");
+    std::fs::create_dir_all(&dir).unwrap();
+    let h = low.bounds_max.x;
+    let front = 0.12 * h;
+    let bolts: Vec<glam::Vec2> =
+        [(0.75, 0.0), (-0.75, 0.3), (0.0, 0.75), (0.3, -0.75), (0.0, 0.0)].iter().map(|&(x, y)| glam::Vec2::new(x, y) * h).collect();
+    let high = dir.join("skew_bolts_high.obj");
+    skew_high(&high, &low, &bolts, 0.08 * h, 0.08 * h);
+    let base = BakeSettings { high_poly: Some(high), front, rear: front, ..Default::default() };
+    let res = 512u32;
+    let normal = &MAPS[MAPS.iter().position(|m| m.name == "Normal").unwrap()];
+    let bake = |settings: &BakeSettings, name: &str| -> Vec<Vec3> {
+        let (maps, _, _) = run_bake(&device, &queue, &low, &gpu_mesh, settings, res);
+        let bytes = read_texture(&device, &queue, &maps.maps[normal.tex]);
+        assert_eq!(bytes.len(), (res * res * 8) as usize, "16-bit float normals");
+        let half = |at: usize| {
+            let h = u16::from_le_bytes([bytes[at], bytes[at + 1]]);
+            let (s, e, m) = (h >> 15, (h >> 10) & 31, h & 1023);
+            let v = if e == 0 { m as f32 * 2f32.powi(-24) } else { (1.0 + m as f32 / 1024.0) * 2f32.powi(e as i32 - 15) };
+            if s == 1 { -v } else { v }
+        };
+        let normals: Vec<Vec3> = (0..(res * res) as usize)
+            .map(|i| {
+                let (x, y) = (half(i * 8 + normal.comp * 2), half(i * 8 + normal.comp * 2 + 2));
+                Vec3::new(x, y, (1.0 - x * x - y * y).max(0.0).sqrt()).normalize_or_zero()
+            })
+            .collect();
+        let png: Vec<u8> = normals.iter().flat_map(|n| n.to_array().map(|v| ((v * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0) as u8)).collect();
+        image::save_buffer(dir.join(format!("skew_bolts_{name}.png")), &png, res, res, image::ExtendedColorType::Rgb8).unwrap();
+        normals
+    };
+    let n = SKEW_RES as usize;
+    let mut full = base.clone();
+    full.skew.insert(0, Arc::new(SkewMask::new(vec![255; n * n], mesh_key(&low)).unwrap()));
+    let ideal = bake(&full, "ideal");
+    let plain = bake(&base, "averaged");
+    let auto = bake(&BakeSettings { skew: auto_masks(&low, base.hard_edge_angle, front), ..base.clone() }, "auto");
+    // Share of texels over 15 degrees off within +Z's island where `inside`
+    // holds for the texel's position on the face (-1..1).
+    let off = |map: &[Vec3], inside: &dyn Fn(glam::Vec2) -> bool| {
+        let (mut bad, mut all) = (0, 0);
+        for y in 0..res / 2 {
+            for x in 0..res / 3 {
+                let uv = glam::Vec2::new((x as f32 + 0.5) / res as f32, (y as f32 + 0.5) / res as f32);
+                // UV to face coordinates (v grows with +Y on this box).
+                let p = glam::Vec2::new(uv.x * 3.0 - 0.5, uv.y * 2.0 - 0.5) / 0.4;
+                if p.abs().max_element() > 0.99 || !inside(p) {
+                    continue;
+                }
+                let i = (y * res + x) as usize;
+                all += 1;
+                bad += (map[i].dot(ideal[i]) < 15f32.to_radians().cos()) as u32;
+            }
+        }
+        100.0 * bad as f32 / all.max(1) as f32
+    };
+    let face = |_: glam::Vec2| true;
+    let at_bolts = |p: glam::Vec2| bolts.iter().any(|b| (p * h).distance(*b) < 0.12 * h);
+    let (a, b) = (off(&plain, &face), off(&auto, &face));
+    let (c, d) = (off(&plain, &at_bolts), off(&auto, &at_bolts));
+    println!("  face over 15 degrees off: averaged {a:.2} %, auto {b:.2} %");
+    println!("  at the bolts: averaged {c:.2} %, auto {d:.2} %");
+    assert!(b < a * 0.5 && d < c * 0.5, "Auto straightens the bolts");
+}
+
+/// Temporary: hashes of unskewed bakes, to compare builds.
+#[test]
+#[ignore]
+fn skew_off_hashes() {
+    let (_, _, device, queue) = gpu_with_adapter();
+    let low = skew_box();
+    let gpu_mesh = GpuMesh::new(&device, &low);
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/bake_test");
+    std::fs::create_dir_all(&dir).unwrap();
+    let h = low.bounds_max.x;
+    let high = dir.join("hash_high.obj");
+    skew_high(&high, &low, &[glam::Vec2::new(0.6 * h, 0.0)], 0.1 * h, 0.2 * h);
+    let cage = dir.join("hash_cage.obj");
+    let pos: Vec<Vec3> = crate::cage::projection_dirs(&low, true).iter().zip(&low.vertices).map(|(d, v)| Vec3::from_array(v.pos) + *d * 0.45 * h).collect();
+    let tris: Vec<[usize; 3]> = low.indices.chunks_exact(3).map(|t| [t[0] as usize, t[1] as usize, t[2] as usize]).collect();
+    skew_obj(&cage, &low, &pos, &tris);
+    let base = BakeSettings { high_poly: Some(high), front: 0.25 * h, rear: 0.25 * h, ..Default::default() };
+    for (name, s) in [
+        ("averaged", base.clone()),
+        ("own normals", BakeSettings { average_normals: false, ..base.clone() }),
+        ("cage file", BakeSettings { cage: Some(cage), ..base.clone() }),
+    ] {
+        let (maps, _, _) = run_bake(&device, &queue, &low, &gpu_mesh, &s, 512);
+        let hashes: Vec<String> = maps
+            .maps
+            .iter()
+            .map(|t| {
+                let h = read_texture(&device, &queue, t).iter().fold(0xcbf29ce484222325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x100000001b3));
+                format!("{h:016x}")
+            })
+            .collect();
+        println!("HASH {name}: {}", hashes.join(" "));
+    }
+}

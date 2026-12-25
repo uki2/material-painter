@@ -46,6 +46,8 @@ struct Globals {
 @group(0) @binding(22) var t_spec: texture_2d<f32>;  // specular level (0.5: 4% reflectance)
 
 const PI: f32 = 3.14159265;
+// The view mode showing the bare model with its baked normal and occlusion.
+const BAKED_MODEL: i32 = 26;
 
 fn rot_y(d: vec3<f32>, a: f32) -> vec3<f32> {
     let c = cos(a);
@@ -145,6 +147,16 @@ fn sample_surface(uv: vec2<f32>) -> Surface {
     let pn = normalize(textureSampleLevel(t_normal, samp, uv, 0.0).xyz * 2.0 - 1.0);
     base = normalize(vec3<f32>(base.xy + pn.xy, base.z * pn.z));
     s.ts = normalize(vec3<f32>(base.xy + vec2<f32>(-hu, ht), base.z));
+    if (i32(g.params.x) == BAKED_MODEL) {
+        // Plain gray with the bake's own normal: nothing painted hides it.
+        s.albedo = vec3<f32>(0.4);
+        s.alpha = 1.0;
+        s.emission = vec3<f32>(0.0);
+        s.rough = 0.5;
+        s.metal = 0.0;
+        s.spec = 0.5;
+        s.ts = vec3<f32>(s.d.x, s.d.y, sqrt(max(1.0 - s.d.x * s.d.x - s.d.y * s.d.y, 0.0)));
+    }
     return s;
 }
 
@@ -428,7 +440,7 @@ fn fs_quad(in: QuadOut) -> @location(0) vec4<f32> {
     // The 2D view has no post pass, so it tone maps here.
     // The 2D view's normals are in texture space: no key light there.
     var lit = shade(s, pn, vec3<f32>(0.0, 0.0, 1.0), 0.0);
-    if (i32(g.params.x) == 0) {
+    if (i32(g.params.x) == 0 || i32(g.params.x) == BAKED_MODEL) {
         lit = aces(lit * g.light.y);
         // See-through texels over a checkerboard.
         let cell = vec2<i32>(floor(in.clip.xy / 8.0));

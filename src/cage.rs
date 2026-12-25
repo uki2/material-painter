@@ -11,6 +11,7 @@
 use crate::bake::{BakeSettings, CAGE_SCALE, CagePaint, MAX_CAGE_REACH, base_name, components};
 use crate::bvh::Bvh;
 use crate::mesh::{HighPoly, Mesh, unique_edges, weld_positions};
+use crate::skew::{SkewMasks, face_normals, skewed};
 use crate::viewport::OverlayVertex;
 use glam::Vec3;
 use std::path::PathBuf;
@@ -83,9 +84,15 @@ pub struct ProbeKey {
     pub cage: Option<PathBuf>,
     pub match_by_name: bool,
     pub average_normals: bool,
+    /// Painted skew: it turns the directions themselves.
+    pub skew: SkewMasks,
 }
 
 impl ProbeKey {
+    pub fn same_but_skew(&self, o: &ProbeKey) -> bool {
+        ProbeKey { skew: o.skew.clone(), ..self.clone() } == *o
+    }
+
     pub fn new(mesh: &Mesh, settings: &BakeSettings) -> ProbeKey {
         ProbeKey {
             mesh: mesh.name.clone(),
@@ -94,6 +101,7 @@ impl ProbeKey {
             cage: settings.high_poly.as_ref().and(settings.cage.clone()),
             match_by_name: settings.match_by_name,
             average_normals: settings.average_normals,
+            skew: settings.high_poly.as_ref().map(|_| settings.skew.clone()).unwrap_or_default(),
         }
     }
 }
@@ -204,6 +212,7 @@ impl CageProbe {
         while (0..tri_count).map(|t| grid(t, spacing).pow(2)).sum::<usize>() > 400_000 {
             spacing *= 1.5;
         }
+        let faces = face_normals(mesh);
         let probe_at = |t: usize, b: [f32; 3]| {
             let mix = |a: &[Vec3]| a[corner(t, 0)] * b[0] + a[corner(t, 1)] * b[1] + a[corner(t, 2)] * b[2];
             let pos = mix(&positions);
@@ -218,6 +227,13 @@ impl CageProbe {
                 None => (mix(&normals).normalize_or_zero(), None),
             };
             let corners = [corner(t, 0), corner(t, 1), corner(t, 2)].map(|v| v as u32);
+            let dir = match key.skew.get(&mesh.set_of(t as u32)) {
+                Some(mask) => {
+                    let uv = (0..3).map(|k| glam::Vec2::from_array(mesh.vertices[corner(t, k)].uv) * b[k]).sum();
+                    skewed(dir, faces[t], mask.sample(uv))
+                }
+                None => dir,
+            };
             Probe { pos, dir, cage_len, tri: t as u32, corners, bary: b, hits: Vec::new() }
         };
         let mut probes: Vec<Probe> = Vec::new();
@@ -476,6 +492,7 @@ mod tests {
             cage: None,
             match_by_name: true,
             average_normals: true,
+            skew: Default::default(),
         };
         (CageProbe::build(low, key).unwrap(), dir)
     }
