@@ -195,6 +195,12 @@ impl PainterApp {
                 if let Some(m) = args.get("match_by_name").and_then(Value::as_bool) {
                     self.bake_settings.match_by_name = m;
                 }
+                if let Some(v) = f32_arg(args, "rounded_edges") {
+                    self.bake_settings.round_edges = v.clamp(0.0, 2.0);
+                }
+                if let Some(m) = args.get("round_parts").and_then(Value::as_bool) {
+                    self.bake_settings.round_parts = m;
+                }
                 if let Some(aa) = args.get("antialiasing").and_then(Value::as_u64) {
                     self.bake_settings.aa = aa.clamp(1, 8) as u32;
                 }
@@ -464,7 +470,7 @@ impl PainterApp {
                     self.view.mode = view_mode(m)?;
                 }
                 self.cam.yaw = f32_arg(args, "yaw").unwrap_or(self.cam.yaw);
-                self.cam.pitch = f32_arg(args, "pitch").unwrap_or(self.cam.pitch).clamp(-1.55, 1.55);
+                self.cam.pitch = f32_arg(args, "pitch").map_or(self.cam.pitch, |p| p.clamp(-1.55, 1.55));
                 self.cam.dist = f32_arg(args, "distance").unwrap_or(self.cam.dist).max(0.05);
                 self.cam.target = self.tool_camera(args).0.target;
                 if let Some(l) = str_arg(args, "layout") {
@@ -985,7 +991,7 @@ impl PainterApp {
         let h = args.get("height").and_then(Value::as_u64).unwrap_or(768).clamp(16, 4096) as u32;
         let mut cam = self.cam;
         cam.yaw = f32_arg(args, "yaw").unwrap_or(cam.yaw);
-        cam.pitch = f32_arg(args, "pitch").unwrap_or(cam.pitch).clamp(-1.55, 1.55);
+        cam.pitch = f32_arg(args, "pitch").map_or(cam.pitch, |p| p.clamp(-1.55, 1.55));
         cam.dist = f32_arg(args, "distance").unwrap_or(cam.dist).max(0.05);
         if let Some(t) = args.get("target").and_then(Value::as_array) {
             for (k, v) in t.iter().take(3).enumerate() {
