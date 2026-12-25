@@ -1,0 +1,24 @@
+[1m[92m    Updating[0m crates.io index
+[1m[92m   Compiling[0m material_painter v0.1.8 (/Users/runner/work/material-painter/material-painter)
+[1m[92m    Finished[0m `test` profile [optimized + debuginfo] target(s) in 2m 19s
+[1m[92m     Running[0m unittests src/main.rs (target/debug/build/material_painter/503493f7f937cc66/out/material_painter-503493f7f937cc66)
+
+running 2 tests
+test preview_test::cage_paint_and_auto_fix ... 
+thread 'preview_test::cage_paint_and_auto_fix' (12257) panicked at /Users/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/epaint-0.37.0/src/text/fonts.rs:806:9:
+No glyph for "│" (U+2502) in Proportional. Installed fonts: ["Ubuntu-Light", "egui-icons", "phosphor"]. Install a font that has it, add a `FontProvider` or `GlyphRasterizer` that can draw it, or allow tofu with `MissingGlyphPolicy::Tofu`.
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+FAILED
+test preview_test::part_separation_keeps_neighbours_off_each_other ...   parts_arm_on_cup (high poly): 24 tris, 2 parts, 24 feature edges, 0.15s GPU, 0.000% missed
+  parts_arm_on_cup (high poly): 24 tris, 2 parts, 24 feature edges, 0.17s GPU, 0.000% missed
+  texels printed by the neighbour: 10565 without separation, 0 with it
+ok
+
+failures:
+
+failures:
+    preview_test::cage_paint_and_auto_fix
+
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 189 filtered out; finished in 15.90s
+
+[1m[91merror[0m: test failed, to rerun pass `--bin material_painter`
