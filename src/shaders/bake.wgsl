@@ -25,8 +25,8 @@ struct BakeU {
     c: vec4<f32>,   // thickness distance, sky rays, cos(sky cone), curvature radius (texels)
     d: vec4<f32>,   // edge threshold, edge max distance, curvature scale, low-poly-only flag
     e: vec4<f32>,   // tile x, tile y, JFA / filter step, seed
-    f: vec4<f32>,   // convex edge BVH root, concave edge BVH root (-1 = none), has cage, low-poly-only edge seed curvature
-    g: vec4<f32>,   // height range (largest distance above / below the low poly a ray can find), baked-map bits, random cell size (world), projection flags (1 built cage: rear scales with it, 2 ignore backfaces, 4 fill misses from the nearest surface)
+    f: vec4<f32>,   // convex edge BVH root, concave edge BVH root (-1 = none), has cage, rounded-edge radius (world, 0 = off)
+    g: vec4<f32>,   // height range (largest distance above / below the low poly a ray can find), baked-map bits, random cell size (world), projection flags (1 built cage: rear scales with it, 2 ignore backfaces, 4 fill misses from the nearest surface, 8 rounded edges blend parts)
     // Custom map slot k (see `bake::CustomMap`), three vec4 each:
     //   [3k]     kind (0 none), distance, cos(spread), rays
     //   [3k + 1] unit direction the fluid or wind comes from, strength
@@ -74,8 +74,9 @@ struct BakeU {
 // (interpolated, unnormalized) and cage_tan.x how far out rays start.
 @group(0) @binding(38) var cage_tan: texture_2d<f32>;
 // Per texel: the source mesh's vertex curvature interpolated at the
-// projected point, and the mean edge length of the source triangle there.
-@group(0) @binding(34) var surf_curv_w: texture_storage_2d<rg32float, write>;
+// projected point, the width of the source triangle there, the bevel's
+// curvature and the triangle (for a low poly alone).
+@group(0) @binding(34) var surf_curv_w: texture_storage_2d<rgba32float, write>;
 @group(0) @binding(35) var surf_curv: texture_2d<f32>;
 // The custom maps, one per channel.
 @group(0) @binding(36) var cust_w: texture_storage_2d<rgba16float, write>;
@@ -97,6 +98,12 @@ const FOLD_COS: f32 = 0.7071;
 // Rays ignore every triangle of this part (contact maps look for the other
 // parts). NONE = off.
 var<private> skip_part: u32 = 0xffffffffu;
+
+// Cycles' AO rays leave the surface itself: the triangle they start on is
+// skipped, and a hit at (float error around) distance 0 still counts, so
+// faces lying on top of each other occlude fully instead of at random.
+var<private> self_tri: u32 = 0xffffffffu;
+var<private> t_min: f32 = 0.0;
 
 // Projection rays skip faces they reach from behind (their face normal
 // points along the ray): the inside of another part, the far side of a
@@ -127,6 +134,19 @@ fn box_entry(ni: u32, o: vec3<f32>, inv: vec3<f32>, tmax: f32) -> f32 {
     let tn = max(max(tmn.x, tmn.y), max(tmn.z, 0.0));
     let tf = min(min(tmx.x, tmx.y), min(tmx.z, tmax));
     return select(MISS, tn, tn <= tf);
+}
+
+// Shares a corner or an edge with `b`, but isn't a copy lying on top of it:
+// rays starting next to the shared corner graze it at distance 0.
+fn neighbors(a: u32, b: u32) -> bool {
+    var corners = 0;
+    for (var i = 0u; i < 3u; i++) {
+        let p = tri_pos[a * 3u + i].xyz;
+        if (all(p == tri_pos[b * 3u].xyz) || all(p == tri_pos[b * 3u + 1u].xyz) || all(p == tri_pos[b * 3u + 2u].xyz)) {
+            corners += 1;
+        }
+    }
+    return corners == 1 || corners == 2;
 }
 
 fn intersect(o: vec3<f32>, d: vec3<f32>, tmax: f32, any_hit: bool) -> Hit {
@@ -203,7 +223,7 @@ fn intersect(o: vec3<f32>, d: vec3<f32>, tmax: f32, any_hit: bool) -> Hit {
                         continue;
                     }
                 }
-                if (t > 0.0 && t < h.t) {
+                if (t > t_min && t < h.t && ti != self_tri && !(t_min < 0.0 && t < -t_min && neighbors(ti, self_tri))) {
                     h.t = t;
                     h.tri = ti;
                     h.b1 = bu;
@@ -544,6 +564,202 @@ fn encode_tangent(hn: vec3<f32>, fr: LowFrame, sign: f32) -> vec3<f32> {
     return normalize(vec3<f32>(dot(hn, bn), dot(hn, cross(fr.rn, fr.rt)), dot(hn, cross(fr.rt, b))) / det);
 }
 
+// ------------------------------------------------------------------ bevel
+
+// Blender's Bevel node, computed exactly instead of sampled. Ported from
+// intern/cycles/kernel/svm/bevel.h (svm_bevel), Blender Foundation,
+// Apache-2.0: the shading normals of all surface within the radius, weighed
+// by (R - r)^3 over its area, which is what that function's three-axis probe
+// rays estimate. Its derivative along the surface, which Blender bakes get from
+// neighboring texels, comes from the same integral.
+
+// Gauss-Legendre on [0, 1]: smooth to the kernel's degree, so no noise.
+const GAUSS_X = array<f32, 4>(0.0694318, 0.3300095, 0.6699905, 0.9305682);
+const GAUSS_W = array<f32, 4>(0.1739274, 0.3260726, 0.3260726, 0.1739274);
+
+// The triangle at hand, in units of the radius, in its own plane around the
+// point's foot: height above the plane, 2D axes, first corner and the rows
+// that turn a 2D offset from it into barycentrics, and the corner normals.
+struct BevelTri {
+    foot: vec3<f32>,
+    x: vec3<f32>,
+    y: vec3<f32>,
+    q0: vec2<f32>,
+    r1: vec2<f32>,
+    r2: vec2<f32>,
+    n0: vec3<f32>,
+    n1: vec3<f32>,
+    n2: vec3<f32>,
+}
+
+// The weighed normal sum and its derivative along the two surface axes.
+struct BevelSum {
+    n: vec3<f32>,
+    dt: vec3<f32>,
+    db: vec3<f32>,
+}
+
+var<private> bevel_tri: BevelTri;
+var<private> bevel_sum: BevelSum;
+var<private> bevel_t: vec3<f32>;
+var<private> bevel_b: vec3<f32>;
+
+fn cross2(a: vec2<f32>, b: vec2<f32>) -> f32 {
+    return a.x * b.y - a.y * b.x;
+}
+
+// Adds the wedge from the foot to `q`, over signed area `da`.
+fn bevel_ray(q: vec2<f32>, da: f32) {
+    for (var k = 0; k < 4; k++) {
+        let t = GAUSS_X[k];
+        let s = q * t;
+        let x = bevel_tri.foot + bevel_tri.x * s.x + bevel_tri.y * s.y;
+        let dist = length(x);
+        if (dist >= 1.0) {
+            continue;
+        }
+        let e = s - bevel_tri.q0;
+        let b1 = dot(e, bevel_tri.r1);
+        let b2 = dot(e, bevel_tri.r2);
+        let m = normalize(bevel_tri.n0 * (1.0 - b1 - b2) + bevel_tri.n1 * b1 + bevel_tri.n2 * b2);
+        let f = 1.0 - dist;
+        let a = da * t * GAUSS_W[k];
+        bevel_sum.n += m * (f * f * f * a);
+        // d/dP of (R - |x - P|)^3.
+        let slope = 3.0 * f * f / max(dist, 1e-4) * a;
+        bevel_sum.dt += m * (dot(x, bevel_t) * slope);
+        bevel_sum.db += m * (dot(x, bevel_b) * slope);
+    }
+}
+
+// The signed part of triangle (foot, a, b) within the disk of radius `rho`:
+// wedges to the edge where it runs inside the disk, to the circle elsewhere.
+fn bevel_edge(a: vec2<f32>, b: vec2<f32>, rho: f32) {
+    let e = b - a;
+    let ee = dot(e, e);
+    let area = cross2(a, b);
+    if (ee < 1e-12 || abs(area) < 1e-9) {
+        return;
+    }
+    let mid = -dot(a, e) / ee;
+    let gap = rho * rho - (dot(a, a) - mid * mid * ee);
+    let half = sqrt(max(gap, 0.0) / ee);
+    var cuts = array<f32, 5>(0.0, clamp(mid - half, 0.0, 1.0), clamp(mid, 0.0, 1.0), clamp(mid + half, 0.0, 1.0), 1.0);
+    for (var i = 0; i < 4; i++) {
+        let l0 = cuts[i];
+        let l1 = cuts[i + 1];
+        if (l1 - l0 < 1e-6) {
+            continue;
+        }
+        if (gap > 0.0 && (i == 1 || i == 2)) {
+            for (var k = 0; k < 4; k++) {
+                bevel_ray(a + e * mix(l0, l1, GAUSS_X[k]), area * (l1 - l0) * GAUSS_W[k]);
+            }
+            continue;
+        }
+        let u0 = a + e * l0;
+        let u1 = a + e * l1;
+        let sweep = atan2(cross2(u0, u1), dot(u0, u1));
+        let pieces = i32(ceil(abs(sweep) / 1.2));
+        if (pieces == 0) {
+            continue;
+        }
+        let start = atan2(u0.y, u0.x);
+        let step = sweep / f32(pieces);
+        for (var j = 0; j < pieces; j++) {
+            for (var k = 0; k < 4; k++) {
+                let ang = start + step * (f32(j) + GAUSS_X[k]);
+                bevel_ray(vec2<f32>(cos(ang), sin(ang)) * rho, rho * rho * step * GAUSS_W[k]);
+            }
+        }
+    }
+}
+
+// The bevelled normal at `p` (shading normal `n`, on part `part`) with
+// radius `r`, and in w its curvature (1 / length, positive on ridges).
+fn bevel(p: vec3<f32>, n: vec3<f32>, part: u32, r: f32, all_parts: bool) -> vec4<f32> {
+    bevel_sum = BevelSum(vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0));
+    bevel_t = normalize(cross(select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(n.y) > 0.9), n));
+    bevel_b = cross(n, bevel_t);
+    var stack: array<u32, 64>;
+    var sp = 1u;
+    stack[0] = 0u;
+    loop {
+        if (sp == 0u) {
+            break;
+        }
+        sp -= 1u;
+        let ni = stack[sp];
+        let a = nodes[ni * 2u];
+        let b = nodes[ni * 2u + 1u];
+        if (length(max(max(a.xyz - p, p - b.xyz), vec3<f32>(0.0))) >= r) {
+            continue;
+        }
+        let first = bitcast<u32>(a.w);
+        let count = bitcast<u32>(b.w);
+        if (count == 0u) {
+            if (sp + 2u <= STACK) {
+                stack[sp] = first;
+                stack[sp + 1u] = first + 1u;
+                sp += 2u;
+            }
+            continue;
+        }
+        for (var i = 0u; i < count; i++) {
+            let ti = first + i;
+            if (!all_parts && bitcast<u32>(tri_pos[ti * 3u].w) != part) {
+                continue;
+            }
+            let v0 = tri_pos[ti * 3u].xyz;
+            let v1 = tri_pos[ti * 3u + 1u].xyz;
+            let v2 = tri_pos[ti * 3u + 2u].xyz;
+            let g = cross(v1 - v0, v2 - v0);
+            if (dot(g, g) < 1e-20) {
+                continue;
+            }
+            let gn = normalize(g);
+            let h = dot(p - v0, gn) / r;
+            if (abs(h) >= 1.0) {
+                continue;
+            }
+            let w = nearest_on_tri(p, v0, v1, v2);
+            if (distance(p, v0 * w.x + v1 * w.y + v2 * w.z) >= r) {
+                continue;
+            }
+            let n0 = tri_nrm[ti * 3u].xyz;
+            let n1 = tri_nrm[ti * 3u + 1u].xyz;
+            let n2 = tri_nrm[ti * 3u + 2u].xyz;
+            let x = normalize(v1 - v0);
+            let y = cross(gn, x);
+            let q0 = vec2<f32>(dot(v0 - p, x), dot(v0 - p, y)) / r;
+            let q1 = vec2<f32>(dot(v1 - p, x), dot(v1 - p, y)) / r;
+            let q2 = vec2<f32>(dot(v2 - p, x), dot(v2 - p, y)) / r;
+            let e1 = q1 - q0;
+            let e2 = q2 - q0;
+            let det = cross2(e1, e2);
+            if (abs(det) < 1e-12) {
+                continue;
+            }
+            bevel_tri = BevelTri(-gn * h, x, y, q0, vec2<f32>(e2.y, -e2.x) / det, vec2<f32>(-e1.y, e1.x) / det, n0, n1, n2);
+            let rho = sqrt(1.0 - h * h);
+            bevel_edge(q0, q1, rho);
+            bevel_edge(q1, q2, rho);
+            bevel_edge(q2, q0, rho);
+        }
+    }
+    let len = length(bevel_sum.n);
+    if (len < 1e-9) {
+        return vec4<f32>(n, 0.0);
+    }
+    let avg = bevel_sum.n / len;
+    // The divergence of the normalized sum along the surface, halved: the
+    // mean curvature.
+    let dt = (bevel_sum.dt - avg * dot(avg, bevel_sum.dt)) / (len * r);
+    let db = (bevel_sum.db - avg * dot(avg, bevel_sum.db)) / (len * r);
+    // The normal never goes past where the texel would face away.
+    return vec4<f32>(select(n, avg, dot(avg, n) > 0.2), 0.5 * (dot(dt, bevel_t) + dot(db, bevel_b)));
+}
+
 // ------------------------------------------------------------------ surface
 
 // Point `p` on triangle `ti` (it lies on it up to float error): barycentrics
@@ -577,7 +793,7 @@ fn surface_hit(ti: u32, p: vec3<f32>) -> Hit {
 
 @compute @workgroup_size(8, 8)
 fn cs_surface(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let c = vec2<i32>(gid.xy);
+    let c = vec2<i32>(gid.xy) + vec2<i32>(u.e.xy);
     if (!in_bounds(c)) {
         return;
     }
@@ -770,6 +986,22 @@ fn cs_surface(@builtin(global_invocation_id) gid: vec3<u32>) {
         idc = ids[bitcast<u32>(tri_pos[center_tri * 3u + 1u].w)].xyz;
         geo = vec4<f32>(hit_geo_normal(center_tri, center_n), f32(pi));
     }
+    // A low poly alone has nothing finer than itself; bevelling it is the
+    // detail a high poly would bring, to the normal map (when rounding is on)
+    // and the curvature. Rays keep leaving the real surface.
+    var bevel_k = 0.0;
+    if (low_only && center_tri != NONE && (u.f.w > 0.0 || (u32(u.g.y) & 2u) != 0u)) {
+        let pi = bitcast<u32>(tri_pos[center_tri * 3u].w);
+        // Blender's reference radius where rounding is off.
+        let radius = select(0.008, u.f.w, u.f.w > 0.0);
+        let bev = bevel(lp.xyz, center_n, pi, radius, (flags & 8u) != 0u);
+        bevel_k = bev.w;
+        if (u.f.w > 0.0) {
+            var fr = LowFrame(n, normalize(tg.xyz - n * dot(n, tg.xyz)), vec3<f32>(0.0), center.n, tg.xyz);
+            fr.b = cross(fr.n, fr.t) * sign;
+            ts = encode_tangent(bev.xyz, fr, sign);
+        }
+    }
     // Heights span [-range, range] around mid-gray. With a cage, rays start
     // up to the cage's largest offset above the low poly, not `front`.
     let range = max(u.g.x, 1e-5);
@@ -786,12 +1018,22 @@ fn cs_surface(@builtin(global_invocation_id) gid: vec3<u32>) {
         let p0 = tri_pos[center_tri * 3u].xyz;
         let p1 = tri_pos[center_tri * 3u + 1u].xyz;
         let p2 = tri_pos[center_tri * 3u + 2u].xyz;
-        tri_size = (distance(p0, p1) + distance(p1, p2) + distance(p2, p0)) / 3.0;
+        // The triangle's width across its longest edge: facets show at
+        // this scale. A mean edge length took long thin strips (ridges,
+        // grooves) for coarse facets and smoothed their AO away.
+        let longest = max(distance(p0, p1), max(distance(p1, p2), distance(p2, p0)));
+        tri_size = length(cross(p1 - p0, p2 - p0)) / max(longest, 1e-9);
     }
-    textureStore(surf_curv_w, c, vec4<f32>(kv, tri_size, 0.0, 0.0));
+    textureStore(surf_curv_w, c, vec4<f32>(kv, tri_size, bevel_k, f32(center_tri)));
 }
 
 // ------------------------------------------------------------------ occlusion
+
+// `p` moved onto the triangle, a hair inside its edges.
+fn on_tri(p: vec3<f32>, a: vec3<f32>, b: vec3<f32>, c: vec3<f32>) -> vec3<f32> {
+    let w = max(nearest_on_tri(p, a, b, c), vec3<f32>(1e-3));
+    return (a * w.x + b * w.y + c * w.z) / (w.x + w.y + w.z);
+}
 
 @compute @workgroup_size(8, 8)
 fn cs_occlusion(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -837,7 +1079,18 @@ fn cs_occlusion(@builtin(global_invocation_id) gid: vec3<u32>) {
     let shift_sky = rand2(seed ^ 0xcc9e2d51u);
 
     // Ambient occlusion, cavity and bent normal share one set of rays.
-    fold_reach = min(max(texel * 1.5, tri_size), u.b.y * 0.1);
+    // A low poly alone is traced as Blender's AO node does (ported from
+    // intern/cycles/kernel/svm/ao.h, Blender Foundation, Apache-2.0): cosine
+    // directions around the shading normal from the point on the triangle
+    // itself, nothing skipped or lifted but that triangle.
+    let own = u.d.w > 0.5;
+    var corner: array<vec3<f32>, 3>;
+    var tri = NONE;
+    if (own && geo_part >= 0.0) {
+        tri = u32(textureLoad(surf_curv, c, 0).a);
+        corner = array<vec3<f32>, 3>(tri_pos[tri * 3u].xyz, tri_pos[tri * 3u + 1u].xyz, tri_pos[tri * 3u + 2u].xyz);
+    }
+    fold_reach = select(min(max(texel * 1.5, tri_size), u.b.y * 0.1), 0.0, tri != NONE);
     fold_n = n;
     fold_part = select(NONE, u32(geo_part), geo_part >= 0.0);
     let ao_n = u32(u.b.x);
@@ -849,8 +1102,15 @@ fn cs_occlusion(@builtin(global_invocation_id) gid: vec3<u32>) {
         let j = rand2(seed ^ (i * 0x02e5be93u + 17u)) - 0.5;
         // Kept above a normal halfway to the smooth one: the facet's own
         // normal alone makes the ray set change at every triangle edge.
-        let o = p + dpx * j.x + dpy * j.y + gs * bias;
-        let d = above(cosine_dir(n, r), gs);
+        var o = p + dpx * j.x + dpy * j.y + gs * bias;
+        var d = above(cosine_dir(n, r), gs);
+        if (tri != NONE) {
+            // Jittered over the texel but kept on the triangle.
+            o = on_tri(p + dpx * j.x + dpy * j.y, corner[0], corner[1], corner[2]);
+            d = cosine_dir(n, r);
+            self_tri = tri;
+            t_min = -2e-6;
+        }
         // Cosine-weighted directions: the plain hit ratio is the
         // cosine-weighted visibility (pdf cos/pi cancels the cosine term).
         let h = intersect(o, d, u.b.y, false);
@@ -863,6 +1123,8 @@ fn cs_occlusion(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
     fold_reach = 0.0;
+    self_tri = NONE;
+    t_min = 0.0;
     var ao = select(1.0, open / f32(ao_n), ao_n > 0u);
     var cavity = select(1.0, cav_open / f32(ao_n), ao_n > 0u);
     // A point buried inside another part (where a ball sinks into its base)
@@ -870,7 +1132,7 @@ fn cs_occlusion(@builtin(global_invocation_id) gid: vec3<u32>) {
     // hitting anything within the AO distance and read open. Those texels
     // are hidden, yet bilinear filtering and the denoiser would carry their
     // white onto the visible contact line, which should be the darkest spot.
-    if (ao_n > 0u && buried(p + gs * bias, n, seed)) {
+    if (ao_n > 0u && !own && buried(p + gs * bias, n)) {
         ao = 0.0;
         cavity = 0.0;
     }
@@ -908,23 +1170,29 @@ fn cs_occlusion(@builtin(global_invocation_id) gid: vec3<u32>) {
     textureStore(bent_w, c, vec4<f32>(bent_n * 0.5 + 0.5, 1.0));
 }
 
-const BURY_RAYS: u32 = 9u;
+const BURY_RAYS: u32 = 32u;
+// Rays allowed to get away before the point counts as outside.
+const BURY_ESCAPES: u32 = 4u;
 
-// Inside a closed part: most rays leaving the surface, however far they go,
-// first meet the back of a face. (Only the outward hemisphere: rays into the
-// point's own part would meet its front.) Open sheets only catch the rays
-// heading their way.
-fn buried(o: vec3<f32>, n: vec3<f32>, seed: u32) -> bool {
-    let shift = rand2(seed ^ 0x85ebca6bu);
-    var back = 0u;
+// Inside a closed part: nearly every ray leaving the surface, however far it
+// goes, first meets the back of a face. (Only the outward hemisphere: rays into
+// the point's own part would meet its front.) Open sheets only catch the rays
+// heading their way. The bar is high and the directions fixed: game meshes
+// have flipped and open pieces whose back faces fill half the view, and a
+// random set near a lower bar turned their texels black one by one.
+fn buried(o: vec3<f32>, n: vec3<f32>) -> bool {
+    var escaped = 0u;
     for (var i = 0u; i < BURY_RAYS; i++) {
-        let d = cone_dir(n, 0.0, hammersley(i, BURY_RAYS, shift));
+        let d = cone_dir(n, 0.0, hammersley(i, BURY_RAYS, vec2<f32>(0.0)));
         let h = intersect(o, d, 1e6, false);
-        if (h.tri != NONE && dot(hit_normal(h, d), d) > 0.0) {
-            back += 1u;
+        if (h.tri == NONE || dot(hit_normal(h, d), d) <= 0.0) {
+            escaped += 1u;
+            if (escaped > BURY_ESCAPES) {
+                return false;
+            }
         }
     }
-    return back * 3u >= BURY_RAYS * 2u;
+    return true;
 }
 
 // ------------------------------------------------------------------ curvature
@@ -947,7 +1215,25 @@ fn cs_curvature(@builtin(global_invocation_id) gid: vec3<u32>) {
     // The source mesh's vertex curvature at the projected point: smooth
     // across its triangles, unlike differences of interpolated normals,
     // which are constant per triangle and show a dense mesh as facets.
-    textureStore(curv_w, c, vec4<f32>(textureLoad(surf_curv, c, 0).r, 0.0, 0.0, 0.0));
+    let sc = textureLoad(surf_curv, c, 0);
+    textureStore(curv_w, c, vec4<f32>(sc.r, sc.b, 0.0, 0.0));
+}
+
+// ------------------------------------------------------------------ edge-preserving weights
+
+// How much a neighbor's ray-traced values may join a texel's, per map (AO,
+// cavity, thickness, sky): 1 where they differ by no more than the ray noise,
+// near 0 across a real step. The filters below work in texels, so on a small
+// map they span a large part of the model and, on distance alone, wash out
+// contact shadows.
+fn noise_weight(a: vec4<f32>, b: vec4<f32>) -> vec4<f32> {
+    let rays = max(vec4<f32>(u.b.x, u.b.x, u.b.w, u.c.y), vec4<f32>(1.0));
+    let m = (a + b) * 0.5;
+    // Variance of a hit ratio, floored so fully open or closed texels still mix.
+    let variance = max(m * (1.0 - m), vec4<f32>(0.05)) / rays;
+    let d = a - b;
+    // A Gaussian two standard deviations wide.
+    return exp(-d * d / (8.0 * variance));
 }
 
 // ------------------------------------------------------------------ triangle-scale smoothing
@@ -1082,14 +1368,21 @@ fn cs_occ_smooth(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
             let d = distance(textureLoad(surf_pos, q, 0).xyz, s.p);
             let g = exp(-0.5 * d * d / (sigma * sigma) + 0.5 * d * d / (wide * wide));
-            let w = gate * g * k;
-            occ += textureLoad(occ_t, q, 0) * w;
+            let oq = textureLoad(occ_t, q, 0);
+            let w = gate * g * k * noise_weight(o0, oq);
+            occ += oq * w;
             osum += w;
             bent += (textureLoad(bent_t, q, 0).xyz * 2.0 - 1.0) * w.x;
         }
     }
     let bn = select(s.n, normalize(bent), dot(bent, bent) > 1e-8);
-    textureStore(occ_w, c, occ / osum);
+    var smoothed = occ / osum;
+    // A low poly alone keeps its AO as traced: smoothing washed out fine
+    // ribs (Blender's bake has no filter).
+    if (u.d.w > 0.5) {
+        smoothed.x = textureLoad(occ_t, c, 0).x;
+    }
+    textureStore(occ_w, c, smoothed);
     textureStore(bent_w, c, vec4<f32>(bn * 0.5 + 0.5, b0.w));
 }
 
@@ -1101,13 +1394,8 @@ fn cs_jfa_init(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (!in_bounds(c)) {
         return;
     }
-    var k = textureLoad(curv_t, c, 0).x * u.d.z;
-    var threshold = u.d.x;
-    if (u.d.w > 0.5) {
-        // The low poly alone: raw curvature against the bevel reach.
-        k = textureLoad(curv_t, c, 0).x;
-        threshold = u.f.w;
-    }
+    let k = textureLoad(curv_t, c, 0).x * u.d.z;
+    let threshold = u.d.x;
     // Seeds come only from inside UV islands, never from the padding.
     let valid = textureLoad(surf_pos, c, 0).w >= 0.0 && interior(c);
     let me = vec2<f32>(c);
@@ -1272,9 +1560,10 @@ fn cs_denoise(@builtin(global_invocation_id) gid: vec3<u32>) {
     let n0 = textureLoad(surf_nrm, c, 0).xyz;
     let texel = texel_size(c, textureLoad(low_pos, c, 0).xyz);
     let kernel = array<f32, 5>(0.0625, 0.25, 0.375, 0.25, 0.0625);
+    let o0 = textureLoad(occ_t, c, 0);
     var occ = vec4<f32>(0.0);
     var bent = vec3<f32>(0.0);
-    var wsum = 0.0;
+    var wsum = vec4<f32>(0.0);
     for (var dy = -2; dy <= 2; dy++) {
         for (var dx = -2; dx <= 2; dx++) {
             let q = c + vec2<i32>(dx, dy) * step;
@@ -1293,14 +1582,15 @@ fn cs_denoise(@builtin(global_invocation_id) gid: vec3<u32>) {
             let wn = pow(max(dot(nq, n0), 0.0), 64.0);
             let plane = abs(dot(qp.xyz - p0, n0)) / (texel * f32(step));
             let wp = exp(-plane * plane * 4.0);
-            let w = kernel[dx + 2] * kernel[dy + 2] * wn * wp;
-            occ += textureLoad(occ_t, q, 0) * w;
-            bent += (textureLoad(bent_t, q, 0).xyz * 2.0 - 1.0) * w;
+            let oq = textureLoad(occ_t, q, 0);
+            let w = kernel[dx + 2] * kernel[dy + 2] * wn * wp * noise_weight(o0, oq);
+            occ += oq * w;
+            bent += (textureLoad(bent_t, q, 0).xyz * 2.0 - 1.0) * w.x;
             wsum += w;
         }
     }
-    if (wsum < 1e-6) {
-        textureStore(occ_w, c, textureLoad(occ_t, c, 0));
+    if (any(wsum < vec4<f32>(1e-6))) {
+        textureStore(occ_w, c, o0);
         textureStore(bent_w, c, textureLoad(bent_t, c, 0));
         return;
     }
@@ -1629,7 +1919,8 @@ fn cs_pack(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let occ = textureLoad(occ_t, c, 0);
     let bent = textureLoad(bent_t, c, 0);
-    let k = textureLoad(curv_t, c, 0).x;
+    let cv = textureLoad(curv_t, c, 0);
+    let k = cv.x;
     let ed = textureLoad(edge_t, c, 0);
     let sn = textureLoad(surf_nrm, c, 0);
     let emax = max(u.d.y, 1e-5);
@@ -1639,7 +1930,11 @@ fn cs_pack(@builtin(global_invocation_id) gid: vec3<u32>) {
     let convex = 1.0 - smoothstep(0.0, line, ed.z);
     let concave = 1.0 - smoothstep(0.0, line, ed.w);
     let ks = k * u.d.z;
-    var curv = 0.5 + 0.5 * clamp(max(max(ks, 0.0), convex) - max(max(-ks, 0.0), concave), -1.0, 1.0);
+    // A low poly alone has the bevel's instead, as Blender bakes it.
+    var curv = 0.5 + 0.5 * clamp(max(ks, convex) - max(-ks, concave), -1.0, 1.0);
+    if (u.d.w > 0.5) {
+        curv = 0.5 + 0.5 * clamp(cv.y * u.d.z, -1.0, 1.0);
+    }
     var edge = clamp(ed.x / emax, 0.0, 1.0);
     var crease = clamp(ed.y / emax, 0.0, 1.0);
     // Maps left out of the bake are neutral: nothing occluded, flat, far

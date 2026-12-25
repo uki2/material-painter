@@ -347,6 +347,8 @@ pub fn tool_list() -> Vec<Value> {
                 "cage": {"type": "string", "description": "Path of a cage mesh (the low poly with pushed-out vertices, same topology); empty string for none"},
                 "front": {"type": "number", "description": "Ray start distance above the low poly (no cage); mesh is ~2 units across"},
                 "rear": {"type": "number", "description": "Ray reach below the low poly"},
+                "rounded_edges": {"type": "number", "description": "Low-poly only: radius that rounds hard edges in the normal map, percent of the model size; 0 = off"},
+                "round_parts": {"type": "boolean", "description": "Rounded edges and curvature also blend separate parts, as one Blender object does; default true"},
                 "match_by_name": {"type": "boolean", "description": "Pair low- and high-poly parts by name (_low/_high suffixes ignored); default true"},
                 "antialiasing": {"type": "integer", "minimum": 1, "maximum": 8, "description": "Supersampling grid per texel (NxN)"},
                 "id_source": {"type": "string", "enum": ["parts", "materials", "vertex_colors"]},

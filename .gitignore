@@ -1,4 +1,5 @@
 /target
 /dist
+/oidn
 /.playwright-mcp
 /tools/update-sign/target
