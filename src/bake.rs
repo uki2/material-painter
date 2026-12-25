@@ -274,6 +274,11 @@ pub struct BakeSettings {
     /// they start from stays closed over hard edges, which leave no gaps or
     /// doubled detail. Off: along each vertex's own normal.
     pub average_normals: bool,
+    /// Low-poly-only bakes: the radius, in percent of the model's largest
+    /// dimension, at which the normal map rounds hard edges (0 = off).
+    pub round_edges: f32,
+    /// Rounded edges also blend into other mesh parts where they meet.
+    pub round_parts: bool,
     /// Rays skip faces they reach from behind (from inside another part or
     /// the high poly's far side). A ray that then finds nothing tries again
     /// without, so high polys with flipped faces still bake.
@@ -325,6 +330,8 @@ impl Default for BakeSettings {
             match_by_name: true,
             cage: None,
             average_normals: true,
+            round_edges: DEFAULT_ROUND_EDGES,
+            round_parts: true,
             ignore_backfaces: true,
             fill_misses: true,
             cage_paint: None,
@@ -335,6 +342,10 @@ impl Default for BakeSettings {
         s
     }
 }
+
+/// Rounded edges of a new bake (percent of the model size): soft enough to
+/// catch light, narrow enough to keep hard-surface shapes.
+pub const DEFAULT_ROUND_EDGES: f32 = 0.4;
 
 /// Largest distance (in the normalized mesh's units) a painted cage reaches
 /// out or in from the low poly.
@@ -395,6 +406,12 @@ impl BakeSettings {
     /// pushed out along averaged normals, by the painted distances.
     pub fn builds_cage(&self) -> bool {
         self.high_poly.is_some() && self.cage.is_none() && (self.average_normals || self.cage_paint.is_some())
+    }
+
+    /// The rounding radius in mesh units (the mesh is normalized to a 2-unit
+    /// box); a high poly brings its own bevels.
+    pub fn round_radius(&self) -> f32 {
+        if self.high_poly.is_some() { 0.0 } else { self.round_edges.max(0.0) * 0.02 }
     }
 
     /// The maps this bake makes (the chosen ones plus the always-baked).
@@ -531,10 +548,6 @@ impl BakeSettings {
 
 /// GPU-ready bake source.
 pub struct PreparedScene {
-    /// Baking the low poly alone: the curvature (1/length) from which its
-    /// surface counts as an edge. 0 for high polys (curvature scale and edge
-    /// threshold decide).
-    edge_seed_curvature: f32,
     nodes: Vec<[f32; 4]>,
     tri_pos: Vec<[f32; 4]>,
     tri_nrm: Vec<[f32; 4]>,
@@ -789,7 +802,10 @@ pub(crate) fn feature_edges(
             }
         }
         let convex = if hard {
-            nb.dot(center[t0] - center[t1]) < 0.0
+            // A face wound against its shading normals (mirrored and flipped
+            // pieces of game meshes) would swap convex and concave.
+            let inside_out = shading_normals.is_some_and(|ns| na.dot(indices[t0 * 3..t0 * 3 + 3].iter().map(|&i| ns[i as usize]).sum()) < 0.0);
+            (nb.dot(center[t0] - center[t1]) < 0.0) != inside_out
         } else {
             let Some(k_min) = bevel_curvature else { continue };
             if cos > cos_bend {
@@ -1204,27 +1220,26 @@ pub fn prepare(low: &Mesh, settings: &BakeSettings, set: usize) -> Result<Prepar
         // Per-triangle attributes ride in the w components: part index, ID
         // index, name group.
         let w = [f32::from_bits(tri_part[t]), f32::from_bits(tri_id[t]), f32::from_bits(src_group[t])];
-        for (k, &v) in indices[t * 3..t * 3 + 3].iter().enumerate() {
-            let p = positions[v as usize];
-            let n = normals[v as usize];
+        // A triangle with one normal all over is flat, whatever bends at its
+        // corners: a large face beside a bevel would otherwise interpolate the
+        // bevel's curvature all the way across and read as edge.
+        let corners = [0, 1, 2].map(|k| indices[t * 3 + k] as usize);
+        let flat = corners.iter().all(|&v| normals[v].distance_squared(normals[corners[0]]) < 1e-8);
+        for (k, v) in corners.into_iter().enumerate() {
+            let p = positions[v];
+            let n = normals[v];
+            let bend = if flat { 0.0 } else { curvature.get(v).copied().unwrap_or(0.0) };
             tri_pos.push([p.x, p.y, p.z, w[k]]);
-            tri_nrm.push([n.x, n.y, n.z, curvature.get(v as usize).copied().unwrap_or(0.0)]);
+            tri_nrm.push([n.x, n.y, n.z, bend]);
         }
     }
-    // A low poly's interpolated normals give unreliable texel curvature, so
-    // its bevels come from the mesh too. High polys keep texel curvature,
-    // which follows their real surface detail.
-    // A bevel is an edge when its radius is within reach of the edge search.
     let edge_max_distance = settings.edge_distance_for(low);
-    let bevels = settings.high_poly.is_none().then(|| 1.0 / (1.25 * edge_max_distance));
-    // Baking the low poly alone, its edges are traced from its (vertex)
-    // curvature like a high poly's, at the curvature the old mesh-bevel test
-    // used; only split-normal hard edges come from the mesh. Mesh bands
-    // traced every bent triangle edge of a dense mesh, which showed as
-    // staircases and scalloped mask borders.
+    // Baking the low poly alone, its bevels are traced from its (vertex)
+    // curvature like a high poly's; only split-normal hard edges come from the
+    // mesh. Mesh bands traced every bent triangle edge of a dense mesh, which
+    // showed as staircases and scalloped mask borders.
     let low_only = settings.high_poly.is_none();
     let [convex, concave] = feature_edges(&positions, &indices, &tri_part, settings.hard_edge_angle, None, low_only.then_some(&normals[..]));
-    let edge_seed_curvature = bevels.unwrap_or(0.0);
     let hard_edge_count = convex.iter().chain(&concave).filter(|s| s.half_width <= 0.0).count();
     let (seg_nodes, segs, edge_roots) = pack_segments([convex, concave]);
 
@@ -1273,7 +1288,6 @@ pub fn prepare(low: &Mesh, settings: &BakeSettings, set: usize) -> Result<Prepar
         prep_seconds: start.elapsed().as_secs_f32(),
         low_draws,
         low_corners,
-        edge_seed_curvature,
         matched_names,
         cage,
         cage_reach,
@@ -1449,6 +1463,7 @@ pub struct GpuBaker {
 }
 
 const TILE: u32 = 256;
+mod surface;
 /// Custom-map tiles are smaller: a flow walk traces hundreds of rays a texel.
 const CUSTOM_TILE: u32 = 128;
 const MAX_IN_FLIGHT: usize = 3;
@@ -1478,8 +1493,12 @@ pub struct BakeRun {
     tri_nrm: Option<wgpu::Buffer>,
     seg_nodes: wgpu::Buffer,
     segs: wgpu::Buffer,
-    /// Ray-traced tiles: x, y and the pass (0 occlusion, 1 custom maps).
+    /// Ray-traced tiles: x, y and the pass (0 occlusion, 1 custom maps); ahead of
+    /// them, the surface pass's when it is too heavy to submit at once.
     tiles: Vec<[u32; 3]>,
+    surface_tiles: usize,
+    /// Held until the last surface tile is submitted.
+    surface: Option<surface::Surface>,
     next_tile: usize,
     done_tiles: Arc<AtomicUsize>,
     in_flight: Arc<AtomicUsize>,
@@ -1599,7 +1618,7 @@ impl GpuBaker {
                 (12, StorageTex(F::Rgba8Unorm)),
                 (26, Storage(true)),
                 (27, StorageTex(F::Rgba32Float)),
-                (34, StorageTex(F::Rg32Float)),
+                (34, StorageTex(F::Rgba32Float)),
                 (33, Tex),
                 (38, Tex),
             ],
@@ -1783,7 +1802,8 @@ impl GpuBaker {
     }
 
     /// Uploads the scene, renders the low-poly UV maps and runs the projection
-    /// pass. Occlusion tiles are then fed by [`GpuBaker::pump`].
+    /// pass. Occlusion tiles are then fed by [`GpuBaker::pump`], as is the surface
+    /// pass itself where it is heavy (see `bake/surface.rs`).
     ///
     /// Returns the device's error when a working texture does not fit, before
     /// any later pass samples it.
@@ -1795,6 +1815,29 @@ impl GpuBaker {
         scene: &PreparedScene,
         settings: &BakeSettings,
         res: u32,
+    ) -> Result<BakeRun, String> {
+        // Only a low poly alone bevels, for rounding and for curvature.
+        let radius = match settings.round_radius() {
+            _ if settings.high_poly.is_some() => 0.0,
+            r if r > 0.0 => r,
+            // Blender's reference radius where rounding is off (see bake.wgsl).
+            _ if settings.bakes(1) => 0.008,
+            _ => 0.0,
+        };
+        let tile = surface::tile_size(&scene.tri_pos, radius);
+        self.start_tiled(device, queue, mesh, scene, settings, res, tile)
+    }
+
+    /// [`GpuBaker::start`] with the surface pass's tile size given.
+    fn start_tiled(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        mesh: &GpuMesh,
+        scene: &PreparedScene,
+        settings: &BakeSettings,
+        res: u32,
+        surface_tile: u32,
     ) -> Result<BakeRun, String> {
         let res = res.min(MAX_BAKE_RES);
         let usage = LAYER_USAGE | wgpu::TextureUsages::STORAGE_BINDING;
@@ -1899,18 +1942,17 @@ impl GpuBaker {
             c: [s.thickness_distance, if s.bakes(4) { s.sky_rays as f32 } else { 0.0 }, s.sky_cone_deg.to_radians().cos(), s.curvature_radius],
             d: [s.edge_threshold, scene.edge_max_distance, scene.curvature_scale, if s.high_poly.is_none() { 1.0 } else { 0.0 }],
             e: [0.0, 0.0, 0.0, 1.0],
-            f: [scene.edge_roots[0], scene.edge_roots[1], if cage.is_some() { 1.0 } else { 0.0 }, scene.edge_seed_curvature],
+            f: [scene.edge_roots[0], scene.edge_roots[1], if cage.is_some() { 1.0 } else { 0.0 }, s.round_radius()],
             // Random ray sets are picked per world cell of about two texels
             // (see `world_seed` in bake.wgsl).
             g: [
                 height_range(s.front, s.rear * if s.builds_cage() { scene.cage_reach / s.front.max(1e-6) } else { 1.0 }, cage.is_some().then_some(scene.cage_reach)),
                 s.baked_maps() as f32,
                 2.0 * scene.uv_scale / res as f32,
-                (u32::from(s.builds_cage()) | u32::from(s.ignore_backfaces) << 1 | u32::from(s.fill_misses) << 2) as f32,
+                (u32::from(s.builds_cage()) | u32::from(s.ignore_backfaces) << 1 | u32::from(s.fill_misses) << 2 | u32::from(s.round_parts) << 3) as f32,
             ],
             cust: [[0.0; 4]; CUSTOM_PER_TEXTURE * 3],
         };
-        let ubuf = Self::uniform_buffer(device, &uniform);
         let nodes = Self::storage(device, "bvh nodes", &scene.nodes);
         let tri_pos = Self::storage(device, "tri positions", &scene.tri_pos);
         let tri_nrm = Self::storage(device, "tri normals", &scene.tri_nrm);
@@ -1927,7 +1969,7 @@ impl GpuBaker {
         let surf_pos = t("surface pos", F::Rgba32Float)?;
         let surf_nrm = t("surface nrm", F::Rgba16Float)?;
         let surf_geo = t("surface geo", F::Rgba32Float)?;
-        let surf_curv = t("surface curvature", F::Rg32Float)?;
+        let surf_curv = t("surface curvature", F::Rgba32Float)?;
         let maps = [
             t("map A", MAP_FORMATS[0])?,
             t("map B", MAP_FORMATS[1])?,
@@ -1940,46 +1982,49 @@ impl GpuBaker {
         for g in 0..groups {
             custom.push((t("custom maps", CUSTOM_FORMAT)?, settings.custom_uniform(g)));
         }
-        let group = Self::group(
-            device,
-            &self.surface.1,
-            vec![
-                (0, ubuf.as_entire_binding()),
-                (1, v(&low[0])),
-                (2, v(&low[1])),
-                (3, v(&low[2])),
-                (4, nodes.as_entire_binding()),
-                (5, tri_pos.as_entire_binding()),
-                (6, tri_nrm.as_entire_binding()),
-                (7, parts.as_entire_binding()),
-                (8, ids.as_entire_binding()),
-                (9, v(&surf_pos)),
-                (10, v(&surf_nrm)),
-                (11, v(&maps[3])),
-                (12, v(&maps[4])),
-                (26, counters.as_entire_binding()),
-                (27, v(&surf_geo)),
-                (33, v(cage.as_ref().map_or(&low[0], |c| &c[0]))),
-                (38, v(cage.as_ref().map_or(&low[2], |c| &c[2]))),
-                (34, v(&surf_curv)),
-            ],
-        );
-        Self::dispatch(&mut encoder, &self.surface.0, &group, res, res);
-
-        let readback = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("bake counters readback"),
-            size: 12,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        encoder.copy_buffer_to_buffer(&counters, 0, &readback, 0, 12);
+        // Tiled and submitted one by one: the bevel is heavy enough at 4096
+        // for one dispatch to run into the driver's time limit.
         queue.submit([encoder.finish()]);
+        use surface::Bound::{Buffer, View};
+        let view = |t: &Tex| View(t.view.clone());
+        let surface = surface::Surface {
+            bind: vec![
+                (1, view(&low[0])),
+                (2, view(&low[1])),
+                (3, view(&low[2])),
+                (4, Buffer(nodes.clone())),
+                (5, Buffer(tri_pos.clone())),
+                (6, Buffer(tri_nrm.clone())),
+                (7, Buffer(parts.clone())),
+                (8, Buffer(ids.clone())),
+                (9, view(&surf_pos)),
+                (10, view(&surf_nrm)),
+                (11, view(&maps[3])),
+                (12, view(&maps[4])),
+                (26, Buffer(counters.clone())),
+                (27, view(&surf_geo)),
+                (33, view(cage.as_ref().map_or(&low[0], |c| &c[0]))),
+                (38, view(cage.as_ref().map_or(&low[2], |c| &c[2]))),
+                (34, view(&surf_curv)),
+            ],
+            counters,
+            size: surface_tile,
+        };
+        let at: Vec<[u32; 2]> =
+            (0..res).step_by(surface_tile as usize).flat_map(|y| (0..res).step_by(surface_tile as usize).map(move |x| [x, y])).collect();
+        // Heavy ones are left to `pump`, so neither the UI nor the GPU stalls on them.
+        let deferred = surface_tile < TILE;
+        if !deferred {
+            for &tile in &at {
+                surface.tile(self, device, queue, &uniform, res, tile);
+            }
+        }
+
         // The raster no longer needs its scratch targets, the cage, or the
         // low-poly normal and tangent. Wait for that pass so the memory is
         // actually free before the occlusion targets are allocated.
         drop(forward);
         drop(backward);
-        drop(group);
         drop(cage);
         drop(tmp);
         drop(parts);
@@ -2010,23 +2055,15 @@ impl GpuBaker {
             missed_texels: AtomicU32::new(0),
             filled_texels: AtomicU32::new(0),
         });
-        {
-            let report = report.clone();
-            let rb = readback.clone();
-            readback.slice(..).map_async(wgpu::MapMode::Read, move |r| {
-                if r.is_ok() {
-                    if let Ok(data) = rb.slice(..).get_mapped_range() {
-                        let c: &[u32] = bytemuck::cast_slice(&data);
-                        report.valid_texels.store(c[0], Ordering::Relaxed);
-                        report.missed_texels.store(c[1], Ordering::Relaxed);
-                        report.filled_texels.store(c[2], Ordering::Relaxed);
-                    }
-                    rb.unmap();
-                }
-            });
-        }
-
         let mut tiles = Vec::new();
+        let surface = if deferred {
+            tiles.extend(at.iter().map(|&[x, y]| [x, y, surface::PASS]));
+            Some(surface)
+        } else {
+            surface.read_counters(device, queue, &report);
+            None
+        };
+        let surface_tiles = tiles.len();
         for y in (0..res).step_by(TILE as usize) {
             for x in (0..res).step_by(TILE as usize) {
                 tiles.push([x, y, 0]);
@@ -2058,6 +2095,8 @@ impl GpuBaker {
             seg_nodes,
             segs,
             tiles,
+            surface_tiles,
+            surface,
             next_tile: 0,
             done_tiles: Arc::new(AtomicUsize::new(0)),
             in_flight: Arc::new(AtomicUsize::new(0)),
@@ -2065,7 +2104,8 @@ impl GpuBaker {
         })
     }
 
-    /// Feeds occlusion tiles to the GPU, keeping a bounded number in flight.
+    /// Feeds the surface pass's deferred tiles, then the occlusion and custom-map
+    /// tiles, to the GPU, keeping a bounded number in flight.
     /// Once every tile has finished, drops the triangle BVH and encodes the
     /// final passes. The GPU runs them in submission order after the last tile.
     ///
@@ -2077,11 +2117,26 @@ impl GpuBaker {
         queue: &wgpu::Queue,
         ctx: &egui::Context,
     ) -> Result<Option<BakedMaps>, String> {
-        while run.next_tile < run.tiles.len() && run.in_flight.load(Ordering::Acquire) < MAX_IN_FLIGHT {
-            let [x, y, pass] = run.tiles[run.next_tile];
+        while let Some(&[x, y, pass]) = run.tiles.get(run.next_tile) {
+            // Surface tiles go one at a time: they are slow, and the UI shares the GPU.
+            let limit = if pass == surface::PASS { 1 } else { MAX_IN_FLIGHT };
+            if run.in_flight.load(Ordering::Acquire) >= limit {
+                break;
+            }
             run.next_tile += 1;
+            if pass == surface::PASS {
+                let surface = run.surface.as_ref().expect("held for its tiles");
+                surface.tile(self, device, queue, &run.uniform, run.res, [x, y]);
+                if run.next_tile == run.surface_tiles {
+                    surface.read_counters(device, queue, &run.report);
+                    run.surface = None;
+                }
+                Self::tile_submitted(run, device, queue, ctx);
+                continue;
+            }
             let mut u = run.uniform;
-            u.e = [x as f32, y as f32, 0.0, run.next_tile as f32];
+            // Seeded by the tile's place among the ray tiles, however the surface was tiled.
+            u.e = [x as f32, y as f32, 0.0, (run.next_tile - run.surface_tiles) as f32];
             let ubuf = Self::uniform_buffer(device, &u);
             let mut encoder = device.create_command_encoder(&Default::default());
             if pass == 0 {
@@ -2125,15 +2180,8 @@ impl GpuBaker {
                 );
                 Self::dispatch(&mut encoder, &self.custom.0, &group, CUSTOM_TILE.min(run.res - x), CUSTOM_TILE.min(run.res - y));
             }
-            run.in_flight.fetch_add(1, Ordering::AcqRel);
             queue.submit([encoder.finish()]);
-            let (in_flight, done, ctx) = (run.in_flight.clone(), run.done_tiles.clone(), ctx.clone());
-            queue.on_submitted_work_done(move || {
-                in_flight.fetch_sub(1, Ordering::AcqRel);
-                done.fetch_add(1, Ordering::AcqRel);
-                ctx.request_repaint();
-            });
-            Self::poll_until_done(device);
+            Self::tile_submitted(run, device, queue, ctx);
         }
         if run.next_tile < run.tiles.len() || run.maps.is_none() {
             return Ok(None);
@@ -2314,6 +2362,18 @@ impl GpuBaker {
         });
         Self::poll_until_done(device);
         Ok(Some(BakedMaps { maps, custom: run.custom.iter().map(|(t, _)| t.clone()).collect() }))
+    }
+
+    /// Counts the tile just submitted as in flight until the GPU is done with it.
+    fn tile_submitted(run: &BakeRun, device: &wgpu::Device, queue: &wgpu::Queue, ctx: &egui::Context) {
+        run.in_flight.fetch_add(1, Ordering::AcqRel);
+        let (in_flight, done, ctx) = (run.in_flight.clone(), run.done_tiles.clone(), ctx.clone());
+        queue.on_submitted_work_done(move || {
+            in_flight.fetch_sub(1, Ordering::AcqRel);
+            done.fetch_add(1, Ordering::AcqRel);
+            ctx.request_repaint();
+        });
+        Self::poll_until_done(device);
     }
 
     /// wgpu runs completion callbacks only while the device is polled, which
@@ -2755,6 +2815,50 @@ pub(crate) mod tests {
             let baked = bake(&device, &queue, mesh, &BakeSettings::default(), 1024);
             write_pngs(&baked, &mesh.name.to_lowercase().replace(' ', "_"));
         }
+    }
+
+    /// Rounded edges of a low-poly-only bake: the normal map tilts toward the
+    /// neighboring face along every hard edge, on both sides of the UV seam,
+    /// flat faces stay flat, curvature is as wide as the rounding, and 0
+    /// leaves the map flat.
+    #[test]
+    #[ignore]
+    fn bake_rounds_hard_edges() {
+        let (device, queue) = gpu();
+        let mesh = hard_box(1);
+        let mut settings = BakeSettings::default();
+        settings.apply_quality(Quality::Draft);
+        let res = 512;
+        // Radius 0.08 on the 2-unit box: about 6 texels of its faces.
+        settings.round_edges = 4.0;
+        let round = bake(&device, &queue, &mesh, &settings, res);
+        write_pngs(&round, "rounded_box");
+        settings.round_edges = 0.0;
+        let sharp = bake(&device, &queue, &mesh, &settings, res);
+        let tex = MAPS[normal_map()].tex;
+        let at = |b: &Baked, x: u32, y: u32| b.maps[tex][(y * res + x) as usize];
+        // The +Z face's island spans x 9..162, y 13..243: a third by a half of
+        // the map, less the margins.
+        let [left, right, top, bottom, mid] = [(11, 128), (159, 128), (85, 15), (85, 240), (85, 128)].map(|(x, y)| at(&round, x, y));
+        assert!(mid[0].abs() < 0.01 && mid[1].abs() < 0.01, "flat face {mid:?}");
+        // About half the radius from the edges, where Cycles' (R - r)^3 weights
+        // have tilted the normal by only a tenth.
+        assert!(left[0] < -0.08 && right[0] > 0.08, "sides {left:?} {right:?}");
+        assert!(top[1] > 0.08 && bottom[1] < -0.08, "top and bottom (+Y up) {top:?} {bottom:?}");
+        let flat = |b: &Baked| (0..(res * res) as usize).filter(|&i| b.inside[i]).all(|i| b.maps[tex][i][0].abs() < 0.01 && b.maps[tex][i][1].abs() < 0.01);
+        assert!(flat(&sharp), "off: a low poly alone bakes flat");
+        // The curvature map is texture 0, channel 1: ridges light, flat faces
+        // mid-gray. Without rounding its radius (0.008) is under a texel here.
+        let [edge, mid] = [12, 85].map(|x| round.value(1, (128 * res + x) as usize));
+        assert!(edge > 0.6 && (mid - 0.5).abs() < 0.005, "curvature edge {edge} flat {mid}");
+        let mid = sharp.value(1, (128 * res + 85) as usize);
+        assert!((mid - 0.5).abs() < 0.005, "curvature flat {mid}");
+        // A broad smooth surface stays near mid-gray, its facets unseen.
+        let ball = bake(&device, &queue, &Primitive::Sphere.build(), &settings, res);
+        let values: Vec<f32> = (0..(res * res) as usize).filter(|&i| ball.inside[i]).map(|i| ball.value(1, i)).collect();
+        let (lo, hi) = values.iter().fold((1.0f32, 0.0f32), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+        // Radius 1: curvature 1, times the mesh's contrast of 0.25.
+        assert!(lo > 0.57 && hi < 0.68, "sphere curvature {lo}..{hi}");
     }
 
     /// What one bake's projection found per texel: inside an island, the low

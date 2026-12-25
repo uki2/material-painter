@@ -518,6 +518,7 @@ impl PainterApp {
             "match_by_name": bs.match_by_name,
             "cage": bs.cage.as_ref().map(|p| p.display().to_string()),
             "average_normals": bs.average_normals,
+            "round_edges": bs.round_edges, "round_parts": bs.round_parts,
             "ignore_backfaces": bs.ignore_backfaces,
             "fill_misses": bs.fill_misses,
             // Rounded: three decimals are finer than a brush stroke.
@@ -659,6 +660,9 @@ impl PainterApp {
         bs.match_by_name = b(bv, "match_by_name", bs.match_by_name);
         bs.cage = s(bv, "cage").map(PathBuf::from).filter(|p| p.is_file());
         bs.average_normals = b(bv, "average_normals", bs.average_normals);
+        // Projects from before rounded edges keep the look they were painted on.
+        bs.round_edges = f(bv, "round_edges", 0.0);
+        bs.round_parts = b(bv, "round_parts", true);
         bs.ignore_backfaces = b(bv, "ignore_backfaces", bs.ignore_backfaces);
         bs.fill_misses = b(bv, "fill_misses", bs.fill_misses);
         bs.cage_paint = bv["cage_paint"].as_array().map(|a| {
@@ -921,5 +925,65 @@ mod tests {
         // And the new format round-trips.
         let back = generator_from(&generator_json(&g)).unwrap();
         assert_eq!(back, g);
+    }
+
+    #[test]
+    #[ignore]
+    fn bake_rounding_survives_a_save() {
+        use eframe::{egui_wgpu, wgpu};
+        let mut setup = egui_wgpu::WgpuSetupCreateNew::without_display_handle();
+        setup.device_descriptor = std::sync::Arc::new(|adapter| wgpu::DeviceDescriptor {
+            label: Some("ui test device"),
+            required_limits: adapter.limits(),
+            ..Default::default()
+        });
+        let mut harness = egui_kittest::Harness::builder()
+            .with_accessibility_check(false)
+            .wgpu_setup(egui_wgpu::WgpuSetup::CreateNew(setup))
+            .build_eframe(|cc| PainterApp::new(cc).expect("app starts"));
+        harness.run_steps(2);
+        let ctx = harness.ctx.clone();
+        let app = harness.state_mut();
+        let path = std::env::temp_dir().join("material_painter_rounding_test.mpp");
+        (app.bake_settings.round_edges, app.bake_settings.round_parts) = (1.25, false);
+        app.save_project(&path).unwrap();
+        (app.bake_settings.round_edges, app.bake_settings.round_parts) = (0.0, true);
+        app.open_project(&path, &ctx).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!((app.bake_settings.round_edges, app.bake_settings.round_parts), (1.25, false));
+    }
+
+    #[test]
+    #[ignore]
+    fn new_projects_start_from_default_bake_settings() {
+        use eframe::{egui_wgpu, wgpu};
+        let mut setup = egui_wgpu::WgpuSetupCreateNew::without_display_handle();
+        setup.device_descriptor = std::sync::Arc::new(|adapter| wgpu::DeviceDescriptor {
+            label: Some("ui test device"),
+            required_limits: adapter.limits(),
+            ..Default::default()
+        });
+        let mut harness = egui_kittest::Harness::builder()
+            .with_accessibility_check(false)
+            .wgpu_setup(egui_wgpu::WgpuSetup::CreateNew(setup))
+            .build_eframe(|cc| PainterApp::new(cc).expect("app starts"));
+        harness.run_steps(2);
+        let ctx = harness.ctx.clone();
+        let app = harness.state_mut();
+        // A project from before rounded edges, with settings of its own.
+        let path = std::env::temp_dir().join("material_painter_defaults_test.mpp");
+        let s = &mut app.bake_settings;
+        (s.round_edges, s.round_parts, s.front, s.aa, s.maps) = (0.0, false, 0.3, 4, 1);
+        s.add_custom(crate::bake::CustomKind::ALL[0]);
+        app.save_project(&path).unwrap();
+        app.open_project(&path, &ctx).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!((app.bake_settings.round_edges, app.bake_settings.custom.len()), (0.0, 1));
+        app.test_new_project();
+        harness.run_steps(3);
+        let app = harness.state_mut();
+        let (s, d) = (&app.bake_settings, crate::bake::BakeSettings::default());
+        assert_eq!((s.round_edges, s.round_parts), (crate::bake::DEFAULT_ROUND_EDGES, true));
+        assert_eq!((s.front, s.aa, s.maps, s.custom.len()), (d.front, d.aa, d.maps, 0));
     }
 }

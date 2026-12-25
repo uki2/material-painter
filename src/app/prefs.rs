@@ -54,6 +54,8 @@ pub struct Preferences {
     pub auto_unwrap: crate::mesh::AutoUnwrap,
     /// Meshes with UVs in UDIM tiles get a texture set per tile.
     pub udim_tiles: bool,
+    /// What keys and mouse buttons mean.
+    pub controls: super::controls::Controls,
     /// Ask GitHub for a newer release when the app starts.
     pub check_updates: bool,
     /// A release the user chose not to hear about again ("0.1.7").
@@ -61,6 +63,9 @@ pub struct Preferences {
     // Interface
     pub ui_scale: f32,
     pub shelf_icon_size: f32,
+    /// Tabs of the workspaces besides painting; Ctrl+G and the graph buttons open them either way.
+    pub designer_tab: bool,
+    pub shader_tab: bool,
     // Viewport
     pub default_hdri: String,
     pub key_light: bool,
@@ -76,6 +81,7 @@ pub struct Preferences {
     pub spacemouse_invert_zoom: bool,
     pub rt_max_samples: u32,
     pub rt_bounces: u32,
+    pub rt_denoise: bool,
     // Painting
     pub brush_size: f32,
     pub brush_hardness: f32,
@@ -113,10 +119,13 @@ impl Default for Preferences {
             bake_on_load: true,
             auto_unwrap: crate::mesh::AutoUnwrap::Missing,
             udim_tiles: true,
+            controls: super::controls::Controls::Blender,
             check_updates: true,
             skipped_update: String::new(),
             ui_scale: 1.0,
             shelf_icon_size: 72.0,
+            designer_tab: false,
+            shader_tab: false,
             default_hdri: "Small Studio".into(),
             key_light: true,
             fov_deg: 38.0,
@@ -130,6 +139,7 @@ impl Default for Preferences {
             spacemouse_invert_zoom: false,
             rt_max_samples: 512,
             rt_bounces: 4,
+            rt_denoise: true,
             brush_size: 70.0,
             brush_hardness: 0.55,
             brush_spacing: 0.08,
@@ -174,6 +184,9 @@ impl Preferences {
         // Past what one json! macro expands.
         v["auto_unwrap"] = json!(self.auto_unwrap.key());
         v["udim_tiles"] = json!(self.udim_tiles);
+        v["controls"] = json!(self.controls.key());
+        v["designer_tab"] = json!(self.designer_tab);
+        v["shader_tab"] = json!(self.shader_tab);
         v["check_updates"] = json!(self.check_updates);
         v["skipped_update"] = json!(self.skipped_update);
         v
@@ -202,6 +215,7 @@ impl Preferences {
             "spacemouse_invert_zoom": self.spacemouse_invert_zoom,
             "rt_max_samples": self.rt_max_samples,
             "rt_bounces": self.rt_bounces,
+            "rt_denoise": self.rt_denoise,
             "brush_size": self.brush_size,
             "brush_hardness": self.brush_hardness,
             "brush_spacing": self.brush_spacing,
@@ -241,6 +255,9 @@ impl Preferences {
             auto_unwrap: v["auto_unwrap"].as_str().and_then(crate::mesh::AutoUnwrap::from_key).unwrap_or(d.auto_unwrap),
             check_updates: b("check_updates", d.check_updates),
             udim_tiles: b("udim_tiles", d.udim_tiles),
+            designer_tab: v["designer_tab"].as_bool().unwrap_or(d.designer_tab),
+            shader_tab: v["shader_tab"].as_bool().unwrap_or(d.shader_tab),
+            controls: v["controls"].as_str().and_then(|k| super::controls::Controls::ALL.into_iter().find(|c| c.key() == k)).unwrap_or(d.controls),
             skipped_update: s("skipped_update", &d.skipped_update),
             ui_scale: f("ui_scale", d.ui_scale, 0.6, 2.5),
             shelf_icon_size: f("shelf_icon_size", d.shelf_icon_size, super::ICON_MIN, super::ICON_MAX),
@@ -257,6 +274,7 @@ impl Preferences {
             spacemouse_invert_zoom: b("spacemouse_invert_zoom", d.spacemouse_invert_zoom),
             rt_max_samples: u("rt_max_samples", d.rt_max_samples as u64, 16, 16384) as u32,
             rt_bounces: u("rt_bounces", d.rt_bounces as u64, 1, 16) as u32,
+            rt_denoise: b("rt_denoise", d.rt_denoise),
             brush_size: f("brush_size", d.brush_size, 1.0, 1000.0),
             brush_hardness: f("brush_hardness", d.brush_hardness, 0.0, 1.0),
             brush_spacing: f("brush_spacing", d.brush_spacing, 0.02, 5.0),
@@ -381,14 +399,18 @@ impl PainterApp {
                 (p.default_resolution, p.bake_on_load, p.auto_unwrap) = (d.default_resolution, d.bake_on_load, d.auto_unwrap);
                 (p.check_updates, p.udim_tiles) = (d.check_updates, d.udim_tiles);
             }
-            Page::Interface => (p.ui_scale, p.shelf_icon_size) = (d.ui_scale, d.shelf_icon_size),
+            Page::Interface => {
+                (p.ui_scale, p.shelf_icon_size) = (d.ui_scale, d.shelf_icon_size);
+                (p.designer_tab, p.shader_tab) = (d.designer_tab, d.shader_tab);
+            }
             Page::Viewport => {
+                p.controls = d.controls;
                 (p.default_hdri, p.key_light, p.fov_deg) = (d.default_hdri, d.key_light, d.fov_deg);
                 (p.orbit_speed, p.zoom_speed, p.invert_zoom) = (d.orbit_speed, d.zoom_speed, d.invert_zoom);
                 (p.spacemouse, p.spacemouse_speed) = (d.spacemouse, d.spacemouse_speed);
                 (p.spacemouse_invert_rotate, p.spacemouse_invert_pan, p.spacemouse_invert_zoom) =
                     (d.spacemouse_invert_rotate, d.spacemouse_invert_pan, d.spacemouse_invert_zoom);
-                (p.rt_max_samples, p.rt_bounces) = (d.rt_max_samples, d.rt_bounces);
+                (p.rt_max_samples, p.rt_bounces, p.rt_denoise) = (d.rt_max_samples, d.rt_bounces, d.rt_denoise);
             }
             Page::Painting => {
                 (p.brush_size, p.brush_hardness, p.brush_spacing, p.poly_padding) = (d.brush_size, d.brush_hardness, d.brush_spacing, d.poly_padding);
@@ -457,8 +479,21 @@ impl PainterApp {
                 labeled(ui, "UI scale", |ui| ui.add(egui::Slider::new(&mut p.ui_scale, 0.6..=2.5).max_decimals(2).suffix("x")));
                 hint(ui, "Applies when you release the slider. Ctrl + / Ctrl - also zoom the interface.");
                 labeled(ui, "Shelf icons", |ui| ui.add(egui::Slider::new(&mut p.shelf_icon_size, super::ICON_MIN..=super::ICON_MAX).max_decimals(0).suffix(" px")));
+                section(ui, "Tabs in the top bar");
+                ui.checkbox(&mut p.designer_tab, "Material Designer");
+                ui.checkbox(&mut p.shader_tab, "Shader Maker");
+                hint(ui, "Ctrl+G still opens the selected layer's graph while its tab is hidden.");
             }
             Page::Viewport => {
+                section(ui, "Keys and mouse");
+                labeled(ui, "Controls", |ui| {
+                    egui::ComboBox::from_id_salt("pref controls").selected_text(p.controls.name()).show_ui(ui, |ui| {
+                        for c in super::controls::Controls::ALL {
+                            ui.selectable_value(&mut p.controls, c, c.name());
+                        }
+                    });
+                });
+                hint(ui, "Blender: navigate and size the brush as in Blender. Help > Controls lists the keys.");
                 section(ui, "Lighting");
                 labeled(ui, "Environment", |ui| {
                     egui::ComboBox::from_id_salt("pref hdri").selected_text(p.default_hdri.as_str()).show_ui(ui, |ui| {
@@ -494,6 +529,8 @@ impl PainterApp {
                 section(ui, "Ray traced preview");
                 labeled(ui, "Max samples", |ui| ui.add(egui::DragValue::new(&mut p.rt_max_samples).range(16..=16384)));
                 labeled(ui, "Bounces", |ui| ui.add(egui::DragValue::new(&mut p.rt_bounces).range(1..=16)));
+                let status = self.raytracer.denoise_status(ui.ctx());
+                ui.add_enabled(status.is_ok(), egui::Checkbox::new(&mut p.rt_denoise, "Denoise")).on_disabled_hover_text(status.err().unwrap_or_default());
             }
             Page::Painting => {
                 section(ui, "New brush defaults");
@@ -591,7 +628,13 @@ impl PainterApp {
         if new.rt_bounces != old.rt_bounces {
             self.rt.bounces = new.rt_bounces;
         }
+        if new.rt_denoise != old.rt_denoise {
+            self.rt.denoise = new.rt_denoise;
+        }
         self.undo.max_entries = new.undo_steps;
+        if new.controls != old.controls {
+            self.status = super::controls::hints(new.controls).ready.into();
+        }
         if new.recent_count != old.recent_count {
             self.recent.truncate(new.recent_count);
         }
@@ -608,11 +651,12 @@ impl PainterApp {
         ctx.set_zoom_factor(p.ui_scale);
         self.shelf.icon_size = p.shelf_icon_size;
         self.cam.fov_y = p.fov_deg.to_radians();
-        (self.rt.max_samples, self.rt.bounces) = (p.rt_max_samples, p.rt_bounces);
+        (self.rt.max_samples, self.rt.bounces, self.rt.denoise) = (p.rt_max_samples, p.rt_bounces, p.rt_denoise);
         self.undo.max_entries = p.undo_steps;
         self.recent.truncate(p.recent_count);
         (self.brush.size, self.brush.hardness, self.brush.spacing) = (p.brush_size, p.brush_hardness, p.brush_spacing);
         self.apply_project_defaults();
+        self.status = super::controls::hints(p.controls).ready.into();
         self.prefs_applied = p;
     }
 
@@ -620,6 +664,9 @@ impl PainterApp {
     pub(super) fn apply_project_defaults(&mut self) {
         let p = &self.prefs;
         self.view.key.on = p.key_light;
+        // All bake settings are saved per project, so none of the last one's carry
+        // over (a new setting is covered by its default alone).
+        self.bake_settings = crate::bake::BakeSettings::default();
         self.bake_settings.apply_quality(p.bake_quality);
         self.bake_settings.match_by_name = p.bake_match_by_name;
     }

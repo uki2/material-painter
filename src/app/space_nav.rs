@@ -5,9 +5,10 @@
 //! buttons frame the model (F).
 
 use super::PainterApp;
-use crate::spacemouse::SpaceMouse;
+use crate::spacemouse::{ConnectError, SpaceMouse};
 use crate::viewport::OrbitCam;
 use eframe::egui;
+use std::sync::mpsc;
 
 /// Deflection ignored around rest, so a resting hand doesn't drift the view.
 const DEADZONE: f32 = 0.04;
@@ -26,6 +27,9 @@ pub(super) struct SpaceNav {
     pub problem: Option<String>,
     /// Look for a device on the next frame.
     pub scan: bool,
+    /// The search under way: listing the USB devices takes long enough to
+    /// stall a frame, so a worker does it.
+    search: Option<mpsc::Receiver<Result<SpaceMouse, ConnectError>>>,
     /// The window had focus last frame.
     focused: bool,
 }
@@ -33,7 +37,7 @@ pub(super) struct SpaceNav {
 impl Default for SpaceNav {
     fn default() -> Self {
         // Looks once at start.
-        Self { device: None, problem: None, scan: true, focused: false }
+        Self { device: None, problem: None, scan: true, search: None, focused: false }
     }
 }
 
@@ -43,6 +47,7 @@ impl PainterApp {
         if !self.prefs.spacemouse {
             self.space.device = None;
             self.space.problem = None;
+            self.space.search = None;
             self.space.scan = true;
             return;
         }
@@ -54,9 +59,19 @@ impl PainterApp {
             self.space.problem = Some("The 3D mouse was disconnected.".into());
         }
         // A device plugged in later is found when the window gets focus back.
-        if self.space.device.is_none() && (std::mem::take(&mut self.space.scan) || regained) {
+        if self.space.device.is_none() && self.space.search.is_none() && (std::mem::take(&mut self.space.scan) || regained) {
+            let (tx, rx) = mpsc::channel();
             let wake = ctx.clone();
-            match SpaceMouse::connect(move || wake.request_repaint()) {
+            std::thread::spawn(move || {
+                let repaint = wake.clone();
+                let _ = tx.send(SpaceMouse::connect(move || repaint.request_repaint()));
+                wake.request_repaint();
+            });
+            self.space.search = Some(rx);
+        }
+        if let Some(found) = self.space.search.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.space.search = None;
+            match found {
                 Ok(d) => {
                     self.space.device = Some(d);
                     self.space.problem = None;
@@ -85,7 +100,7 @@ impl PainterApp {
 
         let k = ORBIT_RATE * p.orbit_speed * dt * flip(p.spacemouse_invert_rotate);
         self.cam.yaw += rz * k;
-        self.cam.pitch = (self.cam.pitch + rx * k).clamp(-1.55, 1.55);
+        self.cam.pitch = self.prefs.controls.limit_pitch(self.cam.pitch + rx * k);
         let (right, up) = self.cam.basis();
         let k = PAN_RATE * self.cam.dist * dt * flip(p.spacemouse_invert_pan);
         self.cam.target += (-right * tx + up * tz) * k;

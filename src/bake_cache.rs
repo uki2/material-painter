@@ -66,6 +66,7 @@ fn code_fingerprint() -> u64 {
         let mut h = Hasher::new();
         for src in [
             include_str!("bake.rs"),
+            include_str!("bake/surface.rs"),
             include_str!("bvh.rs"),
             include_str!("cage.rs"),
             include_str!("mesh.rs"),

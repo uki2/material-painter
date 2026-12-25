@@ -2110,6 +2110,7 @@ dependencies = [
  "glam 0.34.1",
  "hidapi",
  "image",
+ "libloading",
  "lz4_flex",
  "mikktspace",
  "notify",
