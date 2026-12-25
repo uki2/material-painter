@@ -1,0 +1,78 @@
+[1m[92m    Updating[0m crates.io index
+[1m[92m   Compiling[0m material_painter v0.1.8 (/home/runner/work/material-painter/material-painter)
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 2m 01s
+[1m[92m     Running[0m unittests src/main.rs (target/release/build/material_painter/06c051cf51b278d7/out/material_painter-06c051cf51b278d7)
+
+running 9 tests
+test app::project_io::tests::bake_rounding_survives_a_save ... ok
+test bake::tests::bake_averaged_normals_close_hard_edges ...   0.000% missed, 0.762% filled from the nearest surface
+  0.000% missed, 0.000% filled from the nearest surface
+  high-poly normals across hard edges agree: 0.539 along face normals, 1.000 averaged
+ok
+test bake::tests::bake_high_poly_edges_have_width ...   bolt_box_high (high poly): 204 tris, 2 parts, 76 feature edges, 0.28s GPU, 0.000% missed
+  bolt_box_high (high poly): 204 tris, 2 parts, 76 feature edges, 1.04s GPU, 0.000% missed
+  bolt_box_high (high poly): 204 tris, 2 parts, 76 feature edges, 1.06s GPU, 0.000% missed
+  edge width: 0.041 at 256, 0.047 at 512, 0.099 at twice the setting
+  bolt: rim 1.000 (134 texels), foot 0.019 (156 texels)
+  bolt: rim 1.000 (540 texels), foot 0.021 (626 texels)
+  bolt_box_high (high poly): 204 tris, 2 parts, 76 feature edges, 0.93s GPU, 0.000% missed
+ok
+test bake::tests::bake_rounds_hard_edges ...   Hard Box (low poly): 12 tris, 1 parts, 12 feature edges, 0.75s GPU, 0.000% missed
+  Hard Box (low poly): 12 tris, 1 parts, 12 feature edges, 0.73s GPU, 0.000% missed
+  Sphere (low poly): 9216 tris, 1 parts, 0 feature edges, 1.71s GPU, 0.000% missed
+ok
+test bake::tests::bake_skips_maps_left_out ...   Material Ball (low poly): 29872 tris, 7 parts, 0 feature edges, 0.10s GPU, 0.000% missed
+ok
+test bake_edges_test::curvature_edge_sheets ...   parts_high (high poly): 564352 tris, 3 parts, 13021 feature edges, 2.52s GPU, 0.000% missed
+  parts_high (high poly): 564352 tris, 3 parts, 13021 feature edges, 14.90s GPU, 0.000% missed
+  parts_high (low poly): 564352 tris, 3 parts, 12535 feature edges, 2.48s GPU, 0.000% missed
+  curvature only: 2.52s lines, 14.90s soft edges
+  lines: 3.07% light (>0.7), 2.28% dark (<0.3)
+  soft: 4.55% light (>0.7), 4.10% dark (<0.3)
+  alone: 4.70% light (>0.7), 4.21% dark (<0.3)
+ok
+test bake_edges_test::curvature_edge_timing ...   parts_high (high poly): 564352 tris, 3 parts, 13021 feature edges, 10.58s GPU, 0.000% missed
+  parts, edge width 0: 12.63s whole, 10.58s passes
+  parts_high (high poly): 564352 tris, 3 parts, 13021 feature edges, 10.68s GPU, 0.000% missed
+  parts, edge width 0: 12.74s whole, 10.68s passes
+  parts_high (high poly): 564352 tris, 3 parts, 13021 feature edges, 17.24s GPU, 0.000% missed
+  parts, edge width 0.4: 19.29s whole, 17.24s passes
+  parts_high (high poly): 564352 tris, 3 parts, 13021 feature edges, 21.80s GPU, 0.000% missed
+  parts, edge width 2: 23.85s whole, 21.80s passes
+  parts_high (high poly): 564352 tris, 3 parts, 13021 feature edges, 10.65s GPU, 0.000% missed
+  parts, edge width 0: 12.70s whole, 10.65s passes
+  parts_high (high poly): 564352 tris, 3 parts, 13021 feature edges, 17.03s GPU, 0.000% missed
+  parts, edge width 0.4: 19.04s whole, 17.03s passes
+  dense_high (high poly): 1328832 tris, 3 parts, 22759 feature edges, 10.68s GPU, 0.000% missed
+  dense, edge width 0: 15.39s whole, 10.68s passes
+  dense_high (high poly): 1328832 tris, 3 parts, 22759 feature edges, 10.85s GPU, 0.000% missed
+  dense, edge width 0: 15.39s whole, 10.85s passes
+  dense_high (high poly): 1328832 tris, 3 parts, 22759 feature edges, 24.96s GPU, 0.000% missed
+  dense, edge width 0.4: 29.56s whole, 24.96s passes
+  dense_high (high poly): 1328832 tris, 3 parts, 22759 feature edges, 35.01s GPU, 0.000% missed
+  dense, edge width 2: 39.76s whole, 35.01s passes
+  dense_high (high poly): 1328832 tris, 3 parts, 22759 feature edges, 0.00s GPU, 0.000% missed
+  dense, edge width 0: 15.59s whole, 10.98s passes
+  dense_high (high poly): 1328832 tris, 3 parts, 22759 feature edges, 25.47s GPU, 0.000% missed
+  dense, edge width 0.4: 30.13s whole, 25.47s passes
+ok
+test bake_edges_test::curvature_edge_wear ...   parts_high (high poly): 564352 tris, 3 parts, 13021 feature edges, 1.87s GPU, 0.000% missed
+  parts_high (high poly): 564352 tris, 3 parts, 13021 feature edges, 8.42s GPU, 0.000% missed
+ok
+test bake_edges_test::low_only_bake_fingerprint ...   parts_high (low poly): 564352 tris, 3 parts, 12535 feature edges, 7.52s GPU, 0.000% missed
+  map 0: 88d40421cecba4ec
+  map 1: b2d1ffb97959e358
+  map 2: 8c88b7adb069f150
+  map 3: 93f1a3ef89e060ab
+  map 4: 72739f79db7936a4
+  parts_high (low poly): 564352 tris, 3 parts, 12535 feature edges, 7.63s GPU, 0.000% missed
+  map 0: 88d40421cecba4ec
+  map 1: b2d1ffb97959e358
+  map 2: 8c88b7adb069f150
+  map 3: 93f1a3ef89e060ab
+  map 4: 72739f79db7936a4
+  low-only digest 9cccf38aa93c727c
+ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 176 filtered out; finished in 500.01s
+
