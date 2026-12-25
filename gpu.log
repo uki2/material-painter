@@ -1,0 +1,11 @@
+[1m[92m    Updating[0m crates.io index
+[1m[92m   Compiling[0m material_painter v0.1.8 (/Users/runner/work/material-painter/material-painter)
+[1m[92m    Finished[0m `test` profile [optimized + debuginfo] target(s) in 1m 06s
+[1m[92m     Running[0m unittests src/main.rs (target/debug/build/material_painter/503493f7f937cc66/out/material_painter-503493f7f937cc66)
+
+running 8 tests
+test app::project_io::tests::bake_rounding_survives_a_save ... ok
+test app::project_io::tests::new_projects_start_from_default_bake_settings ... [1m[91merror[0m: test failed, to rerun pass `--bin material_painter`
+
+Caused by:
+  process didn't exit successfully: `/Users/runner/work/material-painter/material-painter/target/debug/build/material_painter/503493f7f937cc66/out/material_painter-503493f7f937cc66 --ignored --nocapture --test-threads 1 surface_tiles_of_any_size_bake_the_same surface_tile_times new_projects_start_from_default_bake_settings bake_rounding_survives_a_save a_question_takes_the_command_keys delete_key_removes_the_selected_mask_or_layer delete_takes_path_points_before_the_layer ray_tracing_memory_is_freed_once_it_stays_off` (signal: 5, SIGTRAP: trace/breakpoint trap)
