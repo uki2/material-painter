@@ -8,9 +8,10 @@
 //! the cage brush live. The same hits tell [`CageProbe::auto_fix`] how far
 //! out or in each vertex's cage must reach.
 
-use crate::bake::{BakeSettings, CAGE_SCALE, CagePaint, MAX_CAGE_REACH, base_name, components};
+use crate::bake::{BakeSettings, CAGE_SCALE, CagePaint, MAX_CAGE_REACH, components};
 use crate::bvh::Bvh;
 use crate::mesh::{HighPoly, Mesh, unique_edges, weld_positions};
+use crate::skew::{SkewMasks, face_normals, skewed};
 use crate::viewport::OverlayVertex;
 use glam::Vec3;
 use std::path::PathBuf;
@@ -82,10 +83,17 @@ pub struct ProbeKey {
     pub high_poly: Option<PathBuf>,
     pub cage: Option<PathBuf>,
     pub match_by_name: bool,
+    pub match_parts: bool,
     pub average_normals: bool,
+    /// Painted skew: it turns the directions themselves.
+    pub skew: SkewMasks,
 }
 
 impl ProbeKey {
+    pub fn same_but_skew(&self, o: &ProbeKey) -> bool {
+        ProbeKey { skew: o.skew.clone(), ..self.clone() } == *o
+    }
+
     pub fn new(mesh: &Mesh, settings: &BakeSettings) -> ProbeKey {
         ProbeKey {
             mesh: mesh.name.clone(),
@@ -93,7 +101,9 @@ impl ProbeKey {
             high_poly: settings.high_poly.clone(),
             cage: settings.high_poly.as_ref().and(settings.cage.clone()),
             match_by_name: settings.match_by_name,
+            match_parts: settings.match_parts,
             average_normals: settings.average_normals,
+            skew: settings.high_poly.as_ref().map(|_| settings.skew.clone()).unwrap_or_default(),
         }
     }
 }
@@ -204,6 +214,7 @@ impl CageProbe {
         while (0..tri_count).map(|t| grid(t, spacing).pow(2)).sum::<usize>() > 400_000 {
             spacing *= 1.5;
         }
+        let faces = face_normals(mesh);
         let probe_at = |t: usize, b: [f32; 3]| {
             let mix = |a: &[Vec3]| a[corner(t, 0)] * b[0] + a[corner(t, 1)] * b[1] + a[corner(t, 2)] * b[2];
             let pos = mix(&positions);
@@ -218,6 +229,13 @@ impl CageProbe {
                 None => (mix(&normals).normalize_or_zero(), None),
             };
             let corners = [corner(t, 0), corner(t, 1), corner(t, 2)].map(|v| v as u32);
+            let dir = match key.skew.get(&mesh.set_of(t as u32)) {
+                Some(mask) => {
+                    let uv = (0..3).map(|k| glam::Vec2::from_array(mesh.vertices[corner(t, k)].uv) * b[k]).sum();
+                    skewed(dir, faces[t], mask.sample(uv))
+                }
+                None => dir,
+            };
             Probe { pos, dir, cage_len, tri: t as u32, corners, bary: b, hits: Vec::new() }
         };
         let mut probes: Vec<Probe> = Vec::new();
@@ -278,40 +296,20 @@ impl CageProbe {
             let bvh = Bvh::build(tris);
             let (tri_part, _) = components(&high.positions, &high.indices);
 
-            // Name groups, as the bake pairs them (0 = sees / is seen by all).
-            let mut low_tri_group = vec![0u32; tri_count];
-            let mut high_tri_group = vec![0u32; high.indices.len() / 3];
-            if key.match_by_name && !mesh.objects.is_empty() && !high.objects.is_empty() {
-                let mut groups = std::collections::HashMap::new();
-                for name in &mesh.objects {
-                    let n = groups.len() as u32 + 1;
-                    groups.entry(base_name(name)).or_insert(n);
-                }
-                let high_group: Vec<u32> = high.objects.iter().map(|n| groups.get(&base_name(n)).copied().unwrap_or(0)).collect();
-                let matched: std::collections::HashSet<u32> = high_group.iter().copied().filter(|&g| g > 0).collect();
-                if !matched.is_empty() {
-                    for (g, &o) in high_tri_group.iter_mut().zip(&high.tri_object) {
-                        *g = high_group[o as usize];
-                    }
-                    for (t, g) in low_tri_group.iter_mut().enumerate() {
-                        let group = mesh.tri_object.get(t).map_or(0, |&o| groups[&base_name(&mesh.objects[o as usize])]);
-                        *g = if matched.contains(&group) { group } else { 0 };
-                    }
-                }
-            }
+            // The groups the bake limits each part's rays to.
+            let low = crate::parts::Surface { positions: &positions, indices: &mesh.indices, tri_object: &mesh.tri_object, objects: &mesh.objects };
+            let surface = crate::parts::Surface { positions: &high.positions, indices: &high.indices, tri_object: &high.tri_object, objects: &high.objects };
+            let groups = crate::parts::pair(&low, &surface, &bvh, key.match_by_name, key.match_parts);
 
             use rayon::prelude::*;
             probes.par_iter_mut().for_each_init(Vec::new, |found, p| {
                 let start = p.cage_len.unwrap_or(REACH) + 1e-4;
                 let origin = p.pos + p.dir * start;
                 bvh.all_hits(origin, -p.dir, start + REACH, found);
-                let g = low_tri_group[p.tri as usize];
+                let g = groups.low[p.tri as usize];
                 p.hits = found
                     .iter()
-                    .filter(|&&(_, t)| {
-                        let tg = high_tri_group[t as usize];
-                        g == 0 || tg == 0 || tg == g
-                    })
+                    .filter(|&&(_, t)| crate::parts::sees(g, groups.high[t as usize]))
                     .map(|&(t, tri)| (start - t, tri_part[tri as usize]))
                     .collect();
             });
@@ -475,7 +473,9 @@ mod tests {
             high_poly: Some(path),
             cage: None,
             match_by_name: true,
+            match_parts: true,
             average_normals: true,
+            skew: Default::default(),
         };
         (CageProbe::build(low, key).unwrap(), dir)
     }

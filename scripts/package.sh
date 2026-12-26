@@ -17,6 +17,8 @@ rm -rf "$stage"
 mkdir -p "$stage"
 cp target/release/material_painter "$stage/material-painter"
 cp -r assets "$stage/assets"
+# Open Image Denoise (not in git); without it the preview is not denoised.
+if [ -d oidn ]; then cp -r oidn "$stage/oidn"; fi
 cp LICENSE THIRD_PARTY_NOTICES.html README.md "$stage/"
 cp packaging/linux/material-painter.desktop "$stage/"
 cp packaging/linux/install.sh "$stage/"

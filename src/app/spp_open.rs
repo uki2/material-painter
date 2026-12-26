@@ -374,6 +374,7 @@ impl PainterApp {
         self.switch_set(0);
         self.undo.clear();
         self.saved_serial = self.undo.state_serial();
+        self.saved_bake_paint = self.bake_paint();
         self.project_path = None;
         // Every set at its own size (set above), so after the sizes.
         self.start_bake_all(ctx);
