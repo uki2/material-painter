@@ -8,9 +8,11 @@ mod brushes;
 mod bvh;
 mod cage;
 mod crash;
+mod denoise;
 mod engine;
 mod environment;
 mod export;
+mod glb;
 mod gpu;
 mod graph;
 mod icons;
@@ -18,14 +20,18 @@ mod import;
 mod library;
 mod mcp;
 mod mesh;
+mod parts;
 mod pen;
 mod polyfill;
 mod post;
 mod presets;
 #[cfg(test)]
+mod bake_edges_test;
+#[cfg(test)]
 mod preview_test;
 mod raytrace;
 mod select;
+mod skew;
 mod spacemouse;
 mod spp;
 mod spp_import;
@@ -61,6 +67,8 @@ fn main() -> eframe::Result {
         setup.device_descriptor = Arc::new(|adapter| wgpu::DeviceDescriptor {
             label: Some("material painter device"),
             required_limits: adapter.limits(),
+            // The path tracer times its samples, to trace several per frame.
+            required_features: adapter.features() & wgpu::Features::TIMESTAMP_QUERY,
             ..Default::default()
         });
     }

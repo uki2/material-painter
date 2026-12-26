@@ -98,6 +98,11 @@ impl SpaceMouse {
     /// Opens the first 3D mouse plugged in and starts reading it. `wake` runs whenever the
     /// device reports something (or goes away), so the app can repaint.
     pub fn connect(wake: impl Fn() + Send + 'static) -> Result<Self, ConnectError> {
+        // On macOS hidapi stays tied to the first thread that started it: a second app
+        // in the test process would trap.
+        if cfg!(all(test, target_os = "macos")) {
+            return Err(ConnectError::NotFound);
+        }
         let api = hidapi::HidApi::new().map_err(|_| ConnectError::NotFound)?;
         let candidates: Vec<&hidapi::DeviceInfo> = api.device_list().filter(|d| is_3d_mouse(d)).collect();
         // The multi-axis collection of a device when the system lists its collections apart.

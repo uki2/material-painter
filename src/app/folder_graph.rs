@@ -230,6 +230,20 @@ impl PainterApp {
         &mut self.engine
     }
 
+    /// Selects a layer, or its mask (offscreen tests).
+    pub(crate) fn test_select(&mut self, idx: usize, mask: bool) {
+        self.selected = idx;
+        self.target = if mask { crate::undo::StrokeTarget::Mask } else { crate::undo::StrokeTarget::Content };
+    }
+
+    /// Adds a fill layer with a white mask on top; returns its index (offscreen tests).
+    pub(crate) fn test_add_masked_fill(&mut self) -> usize {
+        let at = self.engine.layers.len();
+        let i = self.engine.add_fill_layer(at, None, "Masked".into(), Default::default(), &mut self.undo);
+        self.engine.add_mask(i, true, None, &mut self.undo);
+        i
+    }
+
     /// Undoes the last edit (offscreen tests).
     pub(crate) fn test_undo_step(&mut self) {
         self.engine.undo(&mut self.undo);
