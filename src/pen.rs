@@ -40,6 +40,7 @@ pub fn from_numpad(key: Key) -> bool {
 
 /// Notes a key press by its scan code. The keypad's codes are not "extended"; the arrows,
 /// Home and the rest that share them are.
+#[cfg(any(windows, test))]
 fn note_key(scan: u32, extended: bool) {
     if extended {
         return;
