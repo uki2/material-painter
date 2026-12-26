@@ -1,0 +1,1 @@
+bake_edges_test --skip timing --skip wear

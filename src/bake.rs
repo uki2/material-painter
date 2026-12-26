@@ -266,6 +266,9 @@ pub struct BakeSettings {
     /// same name (suffixes like _low/_high ignored), so parts close together
     /// don't capture each other's detail.
     pub match_by_name: bool,
+    /// Loose pieces of the two meshes also pair by shape and position, so
+    /// parts are kept apart without matching names (see `parts`).
+    pub match_parts: bool,
     /// A cage mesh (the low poly with pushed-out vertices, same topology):
     /// rays start on the cage and travel toward the low poly.
     pub cage: Option<PathBuf>,
@@ -274,16 +277,33 @@ pub struct BakeSettings {
     /// they start from stays closed over hard edges, which leave no gaps or
     /// doubled detail. Off: along each vertex's own normal.
     pub average_normals: bool,
+    /// Low-poly-only bakes: the radius, in percent of the model's largest
+    /// dimension, at which the normal map rounds hard edges (0 = off).
+    pub round_edges: f32,
+    /// Rounded edges also blend into other mesh parts where they meet.
+    pub round_parts: bool,
+    /// High-poly bakes: the radius, in percent of the model's largest
+    /// dimension, over which the curvature map spreads hard edges and tight
+    /// detail (0 = thin lines along hard edges). Apart from `round_edges`, so
+    /// projects saved before it keep their look.
+    pub edge_width: f32,
     /// Rays skip faces they reach from behind (from inside another part or
     /// the high poly's far side). A ray that then finds nothing tries again
     /// without, so high polys with flipped faces still bake.
     pub ignore_backfaces: bool,
+    /// High-poly bakes: occlusion rays (AO, cavity, bent normal, sky exposure,
+    /// custom exposure and deposits) pass the inside of closed parts, so a
+    /// surface covered by a part reads open instead of black.
+    pub ao_ignore_backfaces: bool,
     /// A texel whose ray finds no surface takes the nearest point of the high
     /// poly instead of staying flat: no holes, even where the cage misses.
     pub fill_misses: bool,
     /// Painted cage distance: a multiplier of front and rear per low-poly
     /// vertex, raised where rays miss and lowered where another part bleeds in.
     pub cage_paint: Option<std::sync::Arc<CagePaint>>,
+    /// Painted skew per texture set (see [`crate::skew`]): turns rays from
+    /// the averaged direction toward the low poly's face normal.
+    pub skew: crate::skew::SkewMasks,
     /// Which maps to bake: a bit per `engine::MAPS` index. Maps left out are
     /// written neutral and their passes skipped where they can be.
     pub maps: u32,
@@ -323,11 +343,17 @@ impl Default for BakeSettings {
             edge_auto: true,
             hard_edge_angle: 35.0,
             match_by_name: true,
+            match_parts: true,
             cage: None,
             average_normals: true,
+            round_edges: DEFAULT_ROUND_EDGES,
+            round_parts: true,
+            edge_width: DEFAULT_ROUND_EDGES,
             ignore_backfaces: true,
+            ao_ignore_backfaces: true,
             fill_misses: true,
             cage_paint: None,
+            skew: Default::default(),
             maps: ALL_MAPS,
             custom: Vec::new(),
         };
@@ -335,6 +361,10 @@ impl Default for BakeSettings {
         s
     }
 }
+
+/// Rounded edges of a new bake (percent of the model size): soft enough to
+/// catch light, narrow enough to keep hard-surface shapes.
+pub const DEFAULT_ROUND_EDGES: f32 = 0.4;
 
 /// Largest distance (in the normalized mesh's units) a painted cage reaches
 /// out or in from the low poly.
@@ -394,7 +424,20 @@ impl BakeSettings {
     /// Whether the bake makes its own cage from the low poly (no cage file):
     /// pushed out along averaged normals, by the painted distances.
     pub fn builds_cage(&self) -> bool {
-        self.high_poly.is_some() && self.cage.is_none() && (self.average_normals || self.cage_paint.is_some())
+        let shaped = self.average_normals || self.cage_paint.is_some() || !self.skew.is_empty();
+        self.high_poly.is_some() && self.cage.is_none() && shaped
+    }
+
+    /// The rounding radius in mesh units (the mesh is normalized to a 2-unit
+    /// box); a high poly brings its own bevels.
+    pub fn round_radius(&self) -> f32 {
+        if self.high_poly.is_some() { 0.0 } else { self.round_edges.max(0.0) * 0.02 }
+    }
+
+    /// The radius of a high poly's soft curvature edges in mesh units (0 =
+    /// off: low poly alone, no edge width, or no curvature map).
+    pub fn soft_edge_radius(&self) -> f32 {
+        if self.high_poly.is_some() && self.bakes(1) { self.edge_width.max(0.0) * 0.02 } else { 0.0 }
     }
 
     /// The maps this bake makes (the chosen ones plus the always-baked).
@@ -461,10 +504,12 @@ impl BakeSettings {
     }
 
     /// Everything [`prepare`] reads: bakes whose keys match can share one
-    /// prepared scene and only redo the GPU passes.
+    /// prepared scene and only redo the GPU passes. The skew masks are read by
+    /// the passes; `prepare` only sees whether they make it build a cage (the
+    /// front distance below is 0 otherwise), so painting them stays quick.
     pub fn prepare_key(&self) -> String {
         format!(
-            "{:?}|{:?}|{}|{:?}|{}|{:?}|{}|{}|{}|{}|{}",
+            "{:?}|{:?}|{}|{:?}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}",
             self.high_poly,
             self.cage,
             self.average_normals,
@@ -473,10 +518,13 @@ impl BakeSettings {
             if self.builds_cage() { self.front } else { 0.0 },
             self.id_source,
             self.match_by_name,
+            self.match_parts,
             self.edge_auto,
             self.edge_max_distance,
             self.curvature_scale,
             self.hard_edge_angle,
+            // The soft edges gather the high poly by their radius.
+            self.soft_edge_radius(),
         )
     }
 
@@ -531,13 +579,11 @@ impl BakeSettings {
 
 /// GPU-ready bake source.
 pub struct PreparedScene {
-    /// Baking the low poly alone: the curvature (1/length) from which its
-    /// surface counts as an edge. 0 for high polys (curvature scale and edge
-    /// threshold decide).
-    edge_seed_curvature: f32,
     nodes: Vec<[f32; 4]>,
     tri_pos: Vec<[f32; 4]>,
     tri_nrm: Vec<[f32; 4]>,
+    /// What the soft edges average (see [`soft::source`]).
+    soft: Option<soft::Source>,
     parts: Vec<[f32; 4]>,
     ids: Vec<[f32; 4]>,
     /// Hard-edge segments (two entries each) and their BVH: convex edges, then concave creases.
@@ -554,14 +600,18 @@ pub struct PreparedScene {
     pub id_regions: Vec<IdRegion>,
     pub source: String,
     pub prep_seconds: f32,
-    /// Low-poly triangles sorted by name group, with (first index, index
+    /// Low-poly triangles sorted by group, with (first index, index
     /// count, group) draws; `None` draws the mesh as is (no matching).
     low_draws: Option<(Vec<u32>, Vec<(u32, u32, u32)>)>,
     /// Name groups matched between low and high poly.
     pub matched_names: usize,
+    /// Parts told apart by shape and position.
+    pub matched_parts: usize,
     /// The low-poly triangles baked: one texture set's. Rays still see the
     /// whole mesh.
     raster: std::ops::Range<u32>,
+    /// The texture set being baked: which skew mask applies.
+    set: usize,
     /// Low-poly-only bakes: one vertex per low-poly corner in BVH order, with
     /// the triangle's BVH slot + 2 in the tangent w (sign = handedness).
     low_corners: Option<Vec<crate::mesh::Vertex>>,
@@ -646,6 +696,22 @@ fn id_color(i: u32) -> [f32; 4] {
     };
     let m = v - c;
     [r + m, g + m, b + m, 1.0]
+}
+
+/// Which parts enclose a volume, or nearly: the area vectors of a closed
+/// surface cancel, those of a flat sheet add up. A shell with its hidden side
+/// left out, even a shallow one (a rivet head, a strap end), still counts; a
+/// flat or gently bent sheet doesn't.
+fn closed_parts(positions: &[Vec3], indices: &[u32], tri_part: &[u32], count: u32) -> Vec<bool> {
+    let mut sums = vec![(Vec3::ZERO, 0.0f32); count as usize];
+    for (tri, &p) in indices.chunks_exact(3).zip(tri_part) {
+        let [a, b, c] = [tri[0], tri[1], tri[2]].map(|i| positions[i as usize]);
+        let area = (b - a).cross(c - a);
+        let s = &mut sums[p as usize];
+        s.0 += area;
+        s.1 += area.length();
+    }
+    sums.iter().map(|(sum, total)| sum.length() < total * 0.85).collect()
 }
 
 /// Connected components over welded positions; returns the part of each triangle.
@@ -789,7 +855,10 @@ pub(crate) fn feature_edges(
             }
         }
         let convex = if hard {
-            nb.dot(center[t0] - center[t1]) < 0.0
+            // A face wound against its shading normals (mirrored and flipped
+            // pieces of game meshes) would swap convex and concave.
+            let inside_out = shading_normals.is_some_and(|ns| na.dot(indices[t0 * 3..t0 * 3 + 3].iter().map(|&i| ns[i as usize]).sum()) < 0.0);
+            (nb.dot(center[t0] - center[t1]) < 0.0) != inside_out
         } else {
             let Some(k_min) = bevel_curvature else { continue };
             if cos > cos_bend {
@@ -1052,36 +1121,6 @@ pub fn prepare(low: &Mesh, settings: &BakeSettings, set: usize) -> Result<Prepar
         }
     };
 
-    // Name groups: 1-based per distinct low-poly base name; 0 = unmatched
-    // (an unmatched low part sees everything, an unmatched high part is seen
-    // by everyone).
-    let mut src_group = vec![0u32; indices.len() / 3];
-    let mut low_draws = None;
-    let mut matched_names = 0;
-    if let (true, Some((src_tri_object, src_names))) = (settings.match_by_name, &src_objects) {
-        if !low.objects.is_empty() && low.tri_object.len() == low_tris && src_tri_object.len() == src_group.len() {
-            let mut groups: HashMap<String, u32> = HashMap::new();
-            for name in &low.objects {
-                let n = groups.len() as u32 + 1;
-                groups.entry(base_name(name)).or_insert(n);
-            }
-            let src_by_object: Vec<u32> = src_names.iter().map(|n| groups.get(&base_name(n)).copied().unwrap_or(0)).collect();
-            for (g, &o) in src_group.iter_mut().zip(src_tri_object) {
-                *g = src_by_object[o as usize];
-            }
-            let matched: std::collections::HashSet<u32> = src_by_object.iter().copied().filter(|&g| g > 0).collect();
-            matched_names = matched.len();
-            if matched_names > 0 {
-                let low_by_object: Vec<u32> =
-                    low.objects.iter().map(|n| groups[&base_name(n)]).map(|g| if matched.contains(&g) { g } else { 0 }).collect();
-                let tris = raster.start as usize..raster.end as usize;
-                low_draws = Some(group_draws(&low.indices, tris, |t| low_by_object[low.tri_object[t] as usize]));
-            } else {
-                src_group.fill(0);
-            }
-        }
-    }
-
     let cage = match &settings.cage {
         Some(path) if settings.high_poly.is_some() => {
             let cage = HighPoly::load(path, low.center, low.scale)?;
@@ -1091,11 +1130,17 @@ pub fn prepare(low: &Mesh, settings: &BakeSettings, set: usize) -> Result<Prepar
                     cage.indices.len() / 3
                 ));
             }
+            let faces = crate::skew::face_normals(low);
             let corners: Vec<crate::mesh::Vertex> = low
                 .indices
                 .iter()
                 .zip(&cage.indices)
-                .map(|(&l, &c)| crate::mesh::Vertex { pos: cage.positions[c as usize].to_array(), ..low.vertices[l as usize] })
+                .enumerate()
+                .map(|(i, (&l, &c))| {
+                    let v = low.vertices[l as usize];
+                    let tangent = [0.0, v.uv[0], v.uv[1], v.tangent[3]];
+                    crate::mesh::Vertex { pos: cage.positions[c as usize].to_array(), normal: faces[i / 3].to_array(), tangent, ..v }
+                })
                 .collect();
             Some(corners)
         }
@@ -1107,16 +1152,20 @@ pub fn prepare(low: &Mesh, settings: &BakeSettings, set: usize) -> Result<Prepar
             // the painted multiplier out. Kept apart, a painted spot only
             // moves where its rays start, never which way they point. The
             // corners carry the direction in `pos` and the distance in the
-            // tangent's x (see `cs_surface`).
+            // tangent's x, and for skew the face normal in `normal` and the
+            // UV in the tangent's yz (see `cs_surface`).
             let dirs = crate::cage::projection_dirs(low, settings.average_normals);
             let paint = settings.cage_paint.as_deref().filter(|p| p.fits(low.vertices.len()));
+            let faces = crate::skew::face_normals(low);
             let corners: Vec<crate::mesh::Vertex> = low
                 .indices
                 .iter()
-                .map(|&l| {
+                .enumerate()
+                .map(|(i, &l)| {
                     let v = low.vertices[l as usize];
                     let reach = (settings.front * paint.map_or(1.0, |p| p.at(l as usize))).min(MAX_CAGE_REACH);
-                    crate::mesh::Vertex { pos: dirs[l as usize].to_array(), tangent: [reach, 0.0, 0.0, v.tangent[3]], ..v }
+                    let tangent = [reach, v.uv[0], v.uv[1], v.tangent[3]];
+                    crate::mesh::Vertex { pos: dirs[l as usize].to_array(), normal: faces[i / 3].to_array(), tangent, ..v }
                 })
                 .collect();
             Some(corners)
@@ -1143,8 +1192,9 @@ pub fn prepare(low: &Mesh, settings: &BakeSettings, set: usize) -> Result<Prepar
             part_hi[p] = part_hi[p].max(positions[v as usize].y);
         }
     }
+    let closed = closed_parts(&positions, &indices, &tri_part, part_count);
     let parts: Vec<[f32; 4]> = (0..part_count as usize)
-        .map(|p| [hash01(p as u32 + 1), part_lo[p], (part_hi[p] - part_lo[p]).max(1e-5), 0.0])
+        .map(|p| [hash01(p as u32 + 1), part_lo[p], (part_hi[p] - part_lo[p]).max(1e-5), f32::from(u8::from(closed[p]))])
         .collect();
     let use_materials = settings.id_source == IdSource::Materials && material_count > 1;
     // Vertex colors: one ID per distinct color, shown as that color.
@@ -1194,6 +1244,27 @@ pub fn prepare(low: &Mesh, settings: &BakeSettings, set: usize) -> Result<Prepar
         indices.chunks_exact(3).map(|t| [t[0], t[1], t[2]].map(|i| positions[i as usize])).collect();
     let bvh = Bvh::build(tris);
 
+    // The groups rays are limited to (see `parts`).
+    let mut src_group = vec![crate::parts::ALL; indices.len() / 3];
+    let mut low_draws = None;
+    let (mut matched_names, mut matched_parts) = (0, 0);
+    if let Some((src_tri_object, src_names)) = &src_objects {
+        let low_positions: Vec<Vec3> = low.vertices.iter().map(|v| Vec3::from_array(v.pos)).collect();
+        let groups = crate::parts::pair(
+            &crate::parts::Surface { positions: &low_positions, indices: &low.indices, tri_object: &low.tri_object, objects: &low.objects },
+            &crate::parts::Surface { positions: &positions, indices: &indices, tri_object: src_tri_object, objects: src_names },
+            &bvh,
+            settings.match_by_name,
+            settings.match_parts,
+        );
+        (matched_names, matched_parts) = (groups.matched_names, groups.matched_parts);
+        if matched_names > 0 || matched_parts > 0 {
+            let tris = raster.start as usize..raster.end as usize;
+            low_draws = Some(group_draws(&low.indices, tris, |t| groups.low[t]));
+            src_group = groups.high;
+        }
+    }
+
     // Curvature comes from the source mesh's vertices (see
     // `vertex_curvature`) and rides in the normal's w.
     let curvature = vertex_curvature(&positions, &normals, &indices, 1.0 / settings.curvature_scale_for(low).max(1e-6));
@@ -1202,29 +1273,30 @@ pub fn prepare(low: &Mesh, settings: &BakeSettings, set: usize) -> Result<Prepar
     for &t in &bvh.order {
         let t = t as usize;
         // Per-triangle attributes ride in the w components: part index, ID
-        // index, name group.
+        // index, the groups that see it.
         let w = [f32::from_bits(tri_part[t]), f32::from_bits(tri_id[t]), f32::from_bits(src_group[t])];
-        for (k, &v) in indices[t * 3..t * 3 + 3].iter().enumerate() {
-            let p = positions[v as usize];
-            let n = normals[v as usize];
+        // A triangle with one normal all over is flat, whatever bends at its
+        // corners: a large face beside a bevel would otherwise interpolate the
+        // bevel's curvature all the way across and read as edge.
+        let corners = [0, 1, 2].map(|k| indices[t * 3 + k] as usize);
+        let flat = corners.iter().all(|&v| normals[v].distance_squared(normals[corners[0]]) < 1e-8);
+        for (k, v) in corners.into_iter().enumerate() {
+            let p = positions[v];
+            let n = normals[v];
+            let bend = if flat { 0.0 } else { curvature.get(v).copied().unwrap_or(0.0) };
             tri_pos.push([p.x, p.y, p.z, w[k]]);
-            tri_nrm.push([n.x, n.y, n.z, curvature.get(v as usize).copied().unwrap_or(0.0)]);
+            tri_nrm.push([n.x, n.y, n.z, bend]);
         }
     }
-    // A low poly's interpolated normals give unreliable texel curvature, so
-    // its bevels come from the mesh too. High polys keep texel curvature,
-    // which follows their real surface detail.
-    // A bevel is an edge when its radius is within reach of the edge search.
+    let soft_radius = settings.soft_edge_radius();
+    let soft = (soft_radius > 0.0).then(|| soft::source(&tri_pos, &tri_nrm, soft_radius));
     let edge_max_distance = settings.edge_distance_for(low);
-    let bevels = settings.high_poly.is_none().then(|| 1.0 / (1.25 * edge_max_distance));
-    // Baking the low poly alone, its edges are traced from its (vertex)
-    // curvature like a high poly's, at the curvature the old mesh-bevel test
-    // used; only split-normal hard edges come from the mesh. Mesh bands
-    // traced every bent triangle edge of a dense mesh, which showed as
-    // staircases and scalloped mask borders.
+    // Baking the low poly alone, its bevels are traced from its (vertex)
+    // curvature like a high poly's; only split-normal hard edges come from the
+    // mesh. Mesh bands traced every bent triangle edge of a dense mesh, which
+    // showed as staircases and scalloped mask borders.
     let low_only = settings.high_poly.is_none();
     let [convex, concave] = feature_edges(&positions, &indices, &tri_part, settings.hard_edge_angle, None, low_only.then_some(&normals[..]));
-    let edge_seed_curvature = bevels.unwrap_or(0.0);
     let hard_edge_count = convex.iter().chain(&concave).filter(|s| s.half_width <= 0.0).count();
     let (seg_nodes, segs, edge_roots) = pack_segments([convex, concave]);
 
@@ -1258,6 +1330,7 @@ pub fn prepare(low: &Mesh, settings: &BakeSettings, set: usize) -> Result<Prepar
         nodes,
         tri_pos,
         tri_nrm,
+        soft,
         parts,
         ids,
         seg_nodes,
@@ -1273,12 +1346,13 @@ pub fn prepare(low: &Mesh, settings: &BakeSettings, set: usize) -> Result<Prepar
         prep_seconds: start.elapsed().as_secs_f32(),
         low_draws,
         low_corners,
-        edge_seed_curvature,
         matched_names,
+        matched_parts,
         cage,
         cage_reach,
         uv_scale: uv_scale(low, raster.clone()),
         raster,
+        set,
     })
 }
 
@@ -1300,6 +1374,7 @@ struct BakeUniform {
     f: [f32; 4],
     g: [f32; 4],
     cust: [[f32; 4]; CUSTOM_PER_TEXTURE * 3],
+    h: [f32; 4],
 }
 
 pub struct BakeReport {
@@ -1314,6 +1389,8 @@ pub struct BakeReport {
     pub id_regions: Vec<IdRegion>,
     /// Low/high-poly part names paired by match-by-name (0 = not matching).
     pub matched_names: usize,
+    /// Parts paired by automatic part separation (0 = not separated).
+    pub matched_parts: usize,
     pub used_cage: bool,
     /// Which maps were baked (a bit per `engine::MAPS` index).
     pub baked: u32,
@@ -1370,6 +1447,7 @@ impl BakeReport {
                 "color": r.color, "triangles": r.triangles, "min": r.min, "max": r.max,
             })).collect::<Vec<_>>(),
             "matched_names": self.matched_names,
+            "matched_parts": self.matched_parts,
             "used_cage": self.used_cage,
             "baked": self.baked,
             "custom": self.custom,
@@ -1404,6 +1482,7 @@ impl BakeReport {
             edge_max_distance: f("edge_max_distance")?,
             id_regions,
             matched_names: u("matched_names")? as usize,
+            matched_parts: u("matched_parts").unwrap_or(0) as usize,
             used_cage: v["used_cage"].as_bool()?,
             baked: v["baked"].as_u64().map_or(ALL_MAPS, |b| b as u32),
             custom: v["custom"].as_array().map_or(Vec::new(), |a| a.iter().filter_map(|x| x.as_u64()).map(|x| x as u32).collect()),
@@ -1437,6 +1516,8 @@ pub struct GpuBaker {
     surface: (wgpu::ComputePipeline, wgpu::BindGroupLayout),
     occlusion: (wgpu::ComputePipeline, wgpu::BindGroupLayout),
     curvature: (wgpu::ComputePipeline, wgpu::BindGroupLayout),
+    soft_edges: (wgpu::ComputePipeline, wgpu::BindGroupLayout),
+    curvature_soft: (wgpu::ComputePipeline, wgpu::BindGroupLayout),
     jfa_init: (wgpu::ComputePipeline, wgpu::BindGroupLayout),
     jfa_step: (wgpu::ComputePipeline, wgpu::BindGroupLayout),
     edges: (wgpu::ComputePipeline, wgpu::BindGroupLayout),
@@ -1449,8 +1530,23 @@ pub struct GpuBaker {
 }
 
 const TILE: u32 = 256;
+mod soft;
+mod surface;
 /// Custom-map tiles are smaller: a flow walk traces hundreds of rays a texel.
 const CUSTOM_TILE: u32 = 128;
+/// Soft edge tiles: a full one stays well under the driver's time limit.
+const SOFT_TILE: u32 = 128;
+/// What the soft edge pass of a high poly holds on the GPU.
+struct SoftRun {
+    target: Tex,
+    nodes: wgpu::Buffer,
+    items: wgpu::Buffer,
+}
+/// The tile pass that bakes them (0 = occlusion, 1.. custom maps).
+const SOFT_PASS: u32 = u32::MAX - 1;
+/// With soft edges, broad curvature gets at most this contrast (where the
+/// contrast is automatic): a thick model's gentle curves would wash out white.
+const BROAD_CONTRAST: f32 = 0.06;
 const MAX_IN_FLIGHT: usize = 3;
 const DILATE: u32 = 16;
 
@@ -1469,6 +1565,8 @@ pub struct BakeRun {
     occ: Tex,
     bent: Tex,
     maps: Option<[Tex; MAP_TEXTURES]>,
+    /// Soft curvature edges of a high poly (see `bake_edges.wgsl`), when on.
+    soft: Option<SoftRun>,
     /// The custom map textures, four maps each, and each one's settings.
     custom: Vec<(Tex, [[f32; 4]; CUSTOM_PER_TEXTURE * 3])>,
     /// Triangle BVH, dropped once the ray tiles have finished so the edge
@@ -1476,10 +1574,17 @@ pub struct BakeRun {
     nodes: Option<wgpu::Buffer>,
     tri_pos: Option<wgpu::Buffer>,
     tri_nrm: Option<wgpu::Buffer>,
+    parts: Option<wgpu::Buffer>,
     seg_nodes: wgpu::Buffer,
     segs: wgpu::Buffer,
-    /// Ray-traced tiles: x, y and the pass (0 occlusion, 1 custom maps).
+    /// Ray-traced tiles: x, y and the pass (0 occlusion, 1 custom maps); ahead of
+    /// them, the surface pass's when it is too heavy to submit at once.
     tiles: Vec<[u32; 3]>,
+    surface_tiles: usize,
+    /// The tiles before the first ray tile.
+    ray_start: usize,
+    /// Held until the last surface tile is submitted.
+    surface: Option<surface::Surface>,
     next_tile: usize,
     done_tiles: Arc<AtomicUsize>,
     in_flight: Arc<AtomicUsize>,
@@ -1536,7 +1641,8 @@ impl GpuBaker {
             &surface_formats.map(gpu::target),
         );
 
-        let module = gpu::shader(device, "bake", include_str!("shaders/bake.wgsl"));
+        let source = concat!(include_str!("shaders/bake.wgsl"), include_str!("shaders/bake_edges.wgsl"));
+        let module = gpu::shader(device, "bake", source);
         let compute = |entry: &str, bindings: &[(u32, Entry)]| {
             let entries: Vec<wgpu::BindGroupLayoutEntry> = bindings
                 .iter()
@@ -1599,9 +1705,11 @@ impl GpuBaker {
                 (12, StorageTex(F::Rgba8Unorm)),
                 (26, Storage(true)),
                 (27, StorageTex(F::Rgba32Float)),
-                (34, StorageTex(F::Rg32Float)),
+                (34, StorageTex(F::Rgba32Float)),
                 (33, Tex),
                 (38, Tex),
+                (39, Tex),
+                (40, Tex),
             ],
         );
         let occlusion = compute(
@@ -1612,6 +1720,7 @@ impl GpuBaker {
                 (4, Storage(false)),
                 (5, Storage(false)),
                 (6, Storage(false)),
+                (7, Storage(false)),
                 (13, Tex),
                 (14, Tex),
                 (15, StorageTex(F::Rgba8Unorm)),
@@ -1622,6 +1731,28 @@ impl GpuBaker {
         );
         let curvature =
             compute("cs_curvature", &[(0, Uniform), (1, Tex), (13, Tex), (14, Tex), (17, StorageTex(F::Rgba16Float)), (35, Tex)]);
+        let soft_edges = compute(
+            "cs_soft_edges",
+            &[
+                (0, Uniform),
+                (1, Tex),
+                (4, Storage(false)),
+                (5, Storage(false)),
+                (6, Storage(false)),
+                (13, Tex),
+                (28, Tex),
+                (29, Storage(false)),
+                (30, Storage(false)),
+                (35, Tex),
+                (42, StorageTex(F::Rgba16Float)),
+                (43, Storage(false)),
+                (44, Storage(false)),
+            ],
+        );
+        let curvature_soft = compute(
+            "cs_curvature_soft",
+            &[(0, Uniform), (13, Tex), (17, StorageTex(F::Rgba16Float)), (35, Tex), (41, Tex)],
+        );
         let jfa_init =
             compute("cs_jfa_init", &[(0, Uniform), (1, Tex), (13, Tex), (18, Tex), (19, StorageTex(F::Rgba32Float))]);
         let jfa_step = compute("cs_jfa_step", &[(0, Uniform), (13, Tex), (20, Tex), (19, StorageTex(F::Rgba32Float)), (28, Tex)]);
@@ -1684,6 +1815,7 @@ impl GpuBaker {
                 (4, Storage(false)),
                 (5, Storage(false)),
                 (6, Storage(false)),
+                (7, Storage(false)),
                 (13, Tex),
                 (14, Tex),
                 (28, Tex),
@@ -1699,6 +1831,8 @@ impl GpuBaker {
             surface,
             occlusion,
             curvature,
+            soft_edges,
+            curvature_soft,
             jfa_init,
             jfa_step,
             edges,
@@ -1783,7 +1917,8 @@ impl GpuBaker {
     }
 
     /// Uploads the scene, renders the low-poly UV maps and runs the projection
-    /// pass. Occlusion tiles are then fed by [`GpuBaker::pump`].
+    /// pass. Occlusion tiles are then fed by [`GpuBaker::pump`], as is the surface
+    /// pass itself where it is heavy (see `bake/surface.rs`).
     ///
     /// Returns the device's error when a working texture does not fit, before
     /// any later pass samples it.
@@ -1795,6 +1930,29 @@ impl GpuBaker {
         scene: &PreparedScene,
         settings: &BakeSettings,
         res: u32,
+    ) -> Result<BakeRun, String> {
+        // Only a low poly alone bevels, for rounding and for curvature.
+        let radius = match settings.round_radius() {
+            _ if settings.high_poly.is_some() => 0.0,
+            r if r > 0.0 => r,
+            // Blender's reference radius where rounding is off (see bake.wgsl).
+            _ if settings.bakes(1) => 0.008,
+            _ => 0.0,
+        };
+        let tile = surface::tile_size(&scene.tri_pos, radius);
+        self.start_tiled(device, queue, mesh, scene, settings, res, tile)
+    }
+
+    /// [`GpuBaker::start`] with the surface pass's tile size given.
+    fn start_tiled(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        mesh: &GpuMesh,
+        scene: &PreparedScene,
+        settings: &BakeSettings,
+        res: u32,
+        surface_tile: u32,
     ) -> Result<BakeRun, String> {
         let res = res.min(MAX_BAKE_RES);
         let usage = LAYER_USAGE | wgpu::TextureUsages::STORAGE_BINDING;
@@ -1820,7 +1978,7 @@ impl GpuBaker {
                     pass.set_vertex_buffer(0, vertices.slice(..));
                     pass.draw(0..corners.len() as u32, 0..1);
                 }
-                // Each name group draws as instance `group`, which the shader
+                // Each group draws as instance `group`, which the shader
                 // records per texel.
                 (None, Some((sorted, draws))) => {
                     let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -1888,6 +2046,15 @@ impl GpuBaker {
         };
 
         let s = settings;
+        // This set's skew mask (only a cage has directions to skew).
+        let skew = s.skew.get(&scene.set).filter(|_| cage.is_some()).map(|m| {
+            let n = crate::skew::SKEW_RES;
+            let tex = Tex::new(device, "skew mask", n, n, F::R8Unorm, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST);
+            let layout = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(n), rows_per_image: Some(n) };
+            let size = wgpu::Extent3d { width: n, height: n, depth_or_array_layers: 1 };
+            queue.write_texture(tex.texture.as_image_copy(), m.data(), layout, size);
+            tex
+        });
         let uniform = BakeUniform {
             a: [res as f32, s.aa as f32, s.front, s.rear],
             b: [
@@ -1899,18 +2066,24 @@ impl GpuBaker {
             c: [s.thickness_distance, if s.bakes(4) { s.sky_rays as f32 } else { 0.0 }, s.sky_cone_deg.to_radians().cos(), s.curvature_radius],
             d: [s.edge_threshold, scene.edge_max_distance, scene.curvature_scale, if s.high_poly.is_none() { 1.0 } else { 0.0 }],
             e: [0.0, 0.0, 0.0, 1.0],
-            f: [scene.edge_roots[0], scene.edge_roots[1], if cage.is_some() { 1.0 } else { 0.0 }, scene.edge_seed_curvature],
+            f: [scene.edge_roots[0], scene.edge_roots[1], if cage.is_some() { 1.0 } else { 0.0 }, s.round_radius()],
             // Random ray sets are picked per world cell of about two texels
             // (see `world_seed` in bake.wgsl).
             g: [
                 height_range(s.front, s.rear * if s.builds_cage() { scene.cage_reach / s.front.max(1e-6) } else { 1.0 }, cage.is_some().then_some(scene.cage_reach)),
                 s.baked_maps() as f32,
                 2.0 * scene.uv_scale / res as f32,
-                (u32::from(s.builds_cage()) | u32::from(s.ignore_backfaces) << 1 | u32::from(s.fill_misses) << 2) as f32,
+                (u32::from(s.builds_cage()) | u32::from(s.ignore_backfaces) << 1 | u32::from(s.fill_misses) << 2 | u32::from(s.round_parts) << 3
+                    | u32::from(skew.is_some()) << 4 | u32::from(s.ao_ignore_backfaces && s.high_poly.is_some()) << 5) as f32,
             ],
             cust: [[0.0; 4]; CUSTOM_PER_TEXTURE * 3],
+            h: [
+                s.soft_edge_radius(),
+                if s.edge_auto { scene.curvature_scale.min(BROAD_CONTRAST) } else { scene.curvature_scale },
+                0.0,
+                0.0,
+            ],
         };
-        let ubuf = Self::uniform_buffer(device, &uniform);
         let nodes = Self::storage(device, "bvh nodes", &scene.nodes);
         let tri_pos = Self::storage(device, "tri positions", &scene.tri_pos);
         let tri_nrm = Self::storage(device, "tri normals", &scene.tri_nrm);
@@ -1927,7 +2100,7 @@ impl GpuBaker {
         let surf_pos = t("surface pos", F::Rgba32Float)?;
         let surf_nrm = t("surface nrm", F::Rgba16Float)?;
         let surf_geo = t("surface geo", F::Rgba32Float)?;
-        let surf_curv = t("surface curvature", F::Rg32Float)?;
+        let surf_curv = t("surface curvature", F::Rgba32Float)?;
         let maps = [
             t("map A", MAP_FORMATS[0])?,
             t("map B", MAP_FORMATS[1])?,
@@ -1940,49 +2113,53 @@ impl GpuBaker {
         for g in 0..groups {
             custom.push((t("custom maps", CUSTOM_FORMAT)?, settings.custom_uniform(g)));
         }
-        let group = Self::group(
-            device,
-            &self.surface.1,
-            vec![
-                (0, ubuf.as_entire_binding()),
-                (1, v(&low[0])),
-                (2, v(&low[1])),
-                (3, v(&low[2])),
-                (4, nodes.as_entire_binding()),
-                (5, tri_pos.as_entire_binding()),
-                (6, tri_nrm.as_entire_binding()),
-                (7, parts.as_entire_binding()),
-                (8, ids.as_entire_binding()),
-                (9, v(&surf_pos)),
-                (10, v(&surf_nrm)),
-                (11, v(&maps[3])),
-                (12, v(&maps[4])),
-                (26, counters.as_entire_binding()),
-                (27, v(&surf_geo)),
-                (33, v(cage.as_ref().map_or(&low[0], |c| &c[0]))),
-                (38, v(cage.as_ref().map_or(&low[2], |c| &c[2]))),
-                (34, v(&surf_curv)),
-            ],
-        );
-        Self::dispatch(&mut encoder, &self.surface.0, &group, res, res);
-
-        let readback = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("bake counters readback"),
-            size: 12,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        encoder.copy_buffer_to_buffer(&counters, 0, &readback, 0, 12);
+        // Tiled and submitted one by one: the bevel is heavy enough at 4096
+        // for one dispatch to run into the driver's time limit.
         queue.submit([encoder.finish()]);
+        use surface::Bound::{Buffer, View};
+        let view = |t: &Tex| View(t.view.clone());
+        let surface = surface::Surface {
+            bind: vec![
+                (1, view(&low[0])),
+                (2, view(&low[1])),
+                (3, view(&low[2])),
+                (4, Buffer(nodes.clone())),
+                (5, Buffer(tri_pos.clone())),
+                (6, Buffer(tri_nrm.clone())),
+                (7, Buffer(parts.clone())),
+                (8, Buffer(ids.clone())),
+                (9, view(&surf_pos)),
+                (10, view(&surf_nrm)),
+                (11, view(&maps[3])),
+                (12, view(&maps[4])),
+                (26, Buffer(counters.clone())),
+                (27, view(&surf_geo)),
+                (33, view(cage.as_ref().map_or(&low[0], |c| &c[0]))),
+                (38, view(cage.as_ref().map_or(&low[2], |c| &c[2]))),
+                (39, view(cage.as_ref().map_or(&low[1], |c| &c[1]))),
+                (40, view(skew.as_ref().unwrap_or(&low[0]))),
+                (34, view(&surf_curv)),
+            ],
+            counters,
+            size: surface_tile,
+        };
+        let at: Vec<[u32; 2]> =
+            (0..res).step_by(surface_tile as usize).flat_map(|y| (0..res).step_by(surface_tile as usize).map(move |x| [x, y])).collect();
+        // Heavy ones are left to `pump`, so neither the UI nor the GPU stalls on them.
+        let deferred = surface_tile < TILE;
+        if !deferred {
+            for &tile in &at {
+                surface.tile(self, device, queue, &uniform, res, tile);
+            }
+        }
+
         // The raster no longer needs its scratch targets, the cage, or the
         // low-poly normal and tangent. Wait for that pass so the memory is
         // actually free before the occlusion targets are allocated.
         drop(forward);
         drop(backward);
-        drop(group);
         drop(cage);
         drop(tmp);
-        drop(parts);
         drop(ids);
         let [low_pos, nrm, tan] = low;
         drop((nrm, tan));
@@ -1999,6 +2176,7 @@ impl GpuBaker {
             edge_max_distance: scene.edge_max_distance,
             id_regions: scene.id_regions.clone(),
             matched_names: scene.matched_names,
+            matched_parts: scene.matched_parts,
             used_cage: scene.cage.is_some(),
             baked: settings.baked_maps(),
             custom: settings.baked_custom().iter().map(|c| c.id).collect(),
@@ -2010,23 +2188,33 @@ impl GpuBaker {
             missed_texels: AtomicU32::new(0),
             filled_texels: AtomicU32::new(0),
         });
-        {
-            let report = report.clone();
-            let rb = readback.clone();
-            readback.slice(..).map_async(wgpu::MapMode::Read, move |r| {
-                if r.is_ok() {
-                    if let Ok(data) = rb.slice(..).get_mapped_range() {
-                        let c: &[u32] = bytemuck::cast_slice(&data);
-                        report.valid_texels.store(c[0], Ordering::Relaxed);
-                        report.missed_texels.store(c[1], Ordering::Relaxed);
-                        report.filled_texels.store(c[2], Ordering::Relaxed);
-                    }
-                    rb.unmap();
-                }
-            });
-        }
-
         let mut tiles = Vec::new();
+        let surface = if deferred {
+            tiles.extend(at.iter().map(|&[x, y]| [x, y, surface::PASS]));
+            Some(surface)
+        } else {
+            surface.read_counters(device, queue, &report);
+            None
+        };
+        let surface_tiles = tiles.len();
+        // Soft edges of a high poly: their cost per texel is bounded (see
+        // `soft`), so their tiles are all alike.
+        let soft = match &scene.soft {
+            Some(source) => {
+                for y in (0..res).step_by(SOFT_TILE as usize) {
+                    for x in (0..res).step_by(SOFT_TILE as usize) {
+                        tiles.push([x, y, SOFT_PASS]);
+                    }
+                }
+                Some(SoftRun {
+                    target: t("soft edges", F::Rgba16Float)?,
+                    nodes: Self::storage(device, "soft edge nodes", &source.nodes),
+                    items: Self::storage(device, "soft edge items", &source.items),
+                })
+            }
+            None => None,
+        };
+        let ray_start = tiles.len();
         for y in (0..res).step_by(TILE as usize) {
             for x in (0..res).step_by(TILE as usize) {
                 tiles.push([x, y, 0]);
@@ -2052,12 +2240,17 @@ impl GpuBaker {
             bent: t("bent normal", F::Rgba8Unorm)?,
             maps: Some(maps),
             custom,
+            soft,
             nodes: Some(nodes),
             tri_pos: Some(tri_pos),
             tri_nrm: Some(tri_nrm),
+            parts: Some(parts),
             seg_nodes,
             segs,
             tiles,
+            surface_tiles,
+            ray_start,
+            surface,
             next_tile: 0,
             done_tiles: Arc::new(AtomicUsize::new(0)),
             in_flight: Arc::new(AtomicUsize::new(0)),
@@ -2065,7 +2258,8 @@ impl GpuBaker {
         })
     }
 
-    /// Feeds occlusion tiles to the GPU, keeping a bounded number in flight.
+    /// Feeds the surface pass's deferred tiles, then the occlusion and custom-map
+    /// tiles, to the GPU, keeping a bounded number in flight.
     /// Once every tile has finished, drops the triangle BVH and encodes the
     /// final passes. The GPU runs them in submission order after the last tile.
     ///
@@ -2077,14 +2271,51 @@ impl GpuBaker {
         queue: &wgpu::Queue,
         ctx: &egui::Context,
     ) -> Result<Option<BakedMaps>, String> {
-        while run.next_tile < run.tiles.len() && run.in_flight.load(Ordering::Acquire) < MAX_IN_FLIGHT {
-            let [x, y, pass] = run.tiles[run.next_tile];
+        while let Some(&[x, y, pass]) = run.tiles.get(run.next_tile) {
+            // Surface tiles go one at a time: they are slow, and the UI shares the GPU.
+            let limit = if pass == surface::PASS { 1 } else { MAX_IN_FLIGHT };
+            if run.in_flight.load(Ordering::Acquire) >= limit {
+                break;
+            }
             run.next_tile += 1;
+            if pass == surface::PASS {
+                let surface = run.surface.as_ref().expect("held for its tiles");
+                surface.tile(self, device, queue, &run.uniform, run.res, [x, y]);
+                if run.next_tile == run.surface_tiles {
+                    surface.read_counters(device, queue, &run.report);
+                    run.surface = None;
+                }
+                Self::tile_submitted(run, device, queue, ctx);
+                continue;
+            }
             let mut u = run.uniform;
-            u.e = [x as f32, y as f32, 0.0, run.next_tile as f32];
+            // Seeded by the tile's place among the ray tiles, however the surface was tiled.
+            u.e = [x as f32, y as f32, 0.0, run.next_tile.saturating_sub(run.ray_start) as f32];
             let ubuf = Self::uniform_buffer(device, &u);
             let mut encoder = device.create_command_encoder(&Default::default());
-            if pass == 0 {
+            if pass == SOFT_PASS {
+                let soft = run.soft.as_ref().expect("soft edge tiles have a target");
+                let group = Self::group(
+                    device,
+                    &self.soft_edges.1,
+                    vec![
+                        (0, ubuf.as_entire_binding()),
+                        (1, v(&run.low_pos)),
+                        (4, run.nodes.as_ref().unwrap().as_entire_binding()),
+                        (5, run.tri_pos.as_ref().unwrap().as_entire_binding()),
+                        (6, run.tri_nrm.as_ref().unwrap().as_entire_binding()),
+                        (13, v(&run.surf_pos)),
+                        (28, v(&run.surf_geo)),
+                        (29, run.seg_nodes.as_entire_binding()),
+                        (30, run.segs.as_entire_binding()),
+                        (35, v(&run.surf_curv)),
+                        (42, v(&soft.target)),
+                        (43, soft.nodes.as_entire_binding()),
+                        (44, soft.items.as_entire_binding()),
+                    ],
+                );
+                Self::dispatch(&mut encoder, &self.soft_edges.0, &group, SOFT_TILE.min(run.res - x), SOFT_TILE.min(run.res - y));
+            } else if pass == 0 {
                 let group = Self::group(
                     device,
                     &self.occlusion.1,
@@ -2094,6 +2325,7 @@ impl GpuBaker {
                         (4, run.nodes.as_ref().unwrap().as_entire_binding()),
                         (5, run.tri_pos.as_ref().unwrap().as_entire_binding()),
                         (6, run.tri_nrm.as_ref().unwrap().as_entire_binding()),
+                        (7, run.parts.as_ref().unwrap().as_entire_binding()),
                         (13, v(&run.surf_pos)),
                         (14, v(&run.surf_nrm)),
                         (15, v(&run.occ)),
@@ -2116,6 +2348,7 @@ impl GpuBaker {
                         (4, run.nodes.as_ref().unwrap().as_entire_binding()),
                         (5, run.tri_pos.as_ref().unwrap().as_entire_binding()),
                         (6, run.tri_nrm.as_ref().unwrap().as_entire_binding()),
+                        (7, run.parts.as_ref().unwrap().as_entire_binding()),
                         (13, v(&run.surf_pos)),
                         (14, v(&run.surf_nrm)),
                         (28, v(&run.surf_geo)),
@@ -2125,15 +2358,8 @@ impl GpuBaker {
                 );
                 Self::dispatch(&mut encoder, &self.custom.0, &group, CUSTOM_TILE.min(run.res - x), CUSTOM_TILE.min(run.res - y));
             }
-            run.in_flight.fetch_add(1, Ordering::AcqRel);
             queue.submit([encoder.finish()]);
-            let (in_flight, done, ctx) = (run.in_flight.clone(), run.done_tiles.clone(), ctx.clone());
-            queue.on_submitted_work_done(move || {
-                in_flight.fetch_sub(1, Ordering::AcqRel);
-                done.fetch_add(1, Ordering::AcqRel);
-                ctx.request_repaint();
-            });
-            Self::poll_until_done(device);
+            Self::tile_submitted(run, device, queue, ctx);
         }
         if run.next_tile < run.tiles.len() || run.maps.is_none() {
             return Ok(None);
@@ -2147,6 +2373,7 @@ impl GpuBaker {
         drop(run.nodes.take());
         drop(run.tri_pos.take());
         drop(run.tri_nrm.take());
+        drop(run.parts.take());
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
 
         // Curvature, edge distance and packing.
@@ -2163,19 +2390,18 @@ impl GpuBaker {
         // Curvature seeds the edge search, so the three are baked together.
         let baked = run.uniform.g[1] as u32;
         if baked & 0b110_0010 != 0 {
-        let g = Self::group(
-            device,
-            &self.curvature.1,
-            vec![
-                (0, ubuf.as_entire_binding()),
-                (1, v(&run.low_pos)),
-                (13, v(&run.surf_pos)),
-                (14, v(&run.surf_nrm)),
-                (17, v(&curv)),
-                (35, v(&run.surf_curv)),
-            ],
-        );
-        Self::dispatch(&mut encoder, &self.curvature.0, &g, res, res);
+        let (pipeline, inputs) = match &run.soft {
+            Some(soft) => (&self.curvature_soft, vec![(41, v(&soft.target))]),
+            None => (&self.curvature, vec![(1, v(&run.low_pos)), (14, v(&run.surf_nrm))]),
+        };
+        let shared = [
+            (0, ubuf.as_entire_binding()),
+            (13, v(&run.surf_pos)),
+            (17, v(&curv)),
+            (35, v(&run.surf_curv)),
+        ];
+        let g = Self::group(device, &pipeline.1, shared.into_iter().chain(inputs).collect());
+        Self::dispatch(&mut encoder, &pipeline.0, &g, res, res);
         // Triangle-scale smoothing (see `cs_curv_smooth`), before edges are
         // seeded from it. An even pass count ends back in `curv`.
         let curv_scratch = Tex::try_new(device, "curvature 2", res, res, F::Rgba16Float, usage)?;
@@ -2314,6 +2540,18 @@ impl GpuBaker {
         });
         Self::poll_until_done(device);
         Ok(Some(BakedMaps { maps, custom: run.custom.iter().map(|(t, _)| t.clone()).collect() }))
+    }
+
+    /// Counts the tile just submitted as in flight until the GPU is done with it.
+    fn tile_submitted(run: &BakeRun, device: &wgpu::Device, queue: &wgpu::Queue, ctx: &egui::Context) {
+        run.in_flight.fetch_add(1, Ordering::AcqRel);
+        let (in_flight, done, ctx) = (run.in_flight.clone(), run.done_tiles.clone(), ctx.clone());
+        queue.on_submitted_work_done(move || {
+            in_flight.fetch_sub(1, Ordering::AcqRel);
+            done.fetch_add(1, Ordering::AcqRel);
+            ctx.request_repaint();
+        });
+        Self::poll_until_done(device);
     }
 
     /// wgpu runs completion callbacks only while the device is polled, which
@@ -2757,6 +2995,50 @@ pub(crate) mod tests {
         }
     }
 
+    /// Rounded edges of a low-poly-only bake: the normal map tilts toward the
+    /// neighboring face along every hard edge, on both sides of the UV seam,
+    /// flat faces stay flat, curvature is as wide as the rounding, and 0
+    /// leaves the map flat.
+    #[test]
+    #[ignore]
+    fn bake_rounds_hard_edges() {
+        let (device, queue) = gpu();
+        let mesh = hard_box(1);
+        let mut settings = BakeSettings::default();
+        settings.apply_quality(Quality::Draft);
+        let res = 512;
+        // Radius 0.08 on the 2-unit box: about 6 texels of its faces.
+        settings.round_edges = 4.0;
+        let round = bake(&device, &queue, &mesh, &settings, res);
+        write_pngs(&round, "rounded_box");
+        settings.round_edges = 0.0;
+        let sharp = bake(&device, &queue, &mesh, &settings, res);
+        let tex = MAPS[normal_map()].tex;
+        let at = |b: &Baked, x: u32, y: u32| b.maps[tex][(y * res + x) as usize];
+        // The +Z face's island spans x 9..162, y 13..243: a third by a half of
+        // the map, less the margins.
+        let [left, right, top, bottom, mid] = [(11, 128), (159, 128), (85, 15), (85, 240), (85, 128)].map(|(x, y)| at(&round, x, y));
+        assert!(mid[0].abs() < 0.01 && mid[1].abs() < 0.01, "flat face {mid:?}");
+        // About half the radius from the edges, where Cycles' (R - r)^3 weights
+        // have tilted the normal by only a tenth.
+        assert!(left[0] < -0.08 && right[0] > 0.08, "sides {left:?} {right:?}");
+        assert!(top[1] > 0.08 && bottom[1] < -0.08, "top and bottom (+Y up) {top:?} {bottom:?}");
+        let flat = |b: &Baked| (0..(res * res) as usize).filter(|&i| b.inside[i]).all(|i| b.maps[tex][i][0].abs() < 0.01 && b.maps[tex][i][1].abs() < 0.01);
+        assert!(flat(&sharp), "off: a low poly alone bakes flat");
+        // The curvature map is texture 0, channel 1: ridges light, flat faces
+        // mid-gray. Without rounding its radius (0.008) is under a texel here.
+        let [edge, mid] = [12, 85].map(|x| round.value(1, (128 * res + x) as usize));
+        assert!(edge > 0.6 && (mid - 0.5).abs() < 0.005, "curvature edge {edge} flat {mid}");
+        let mid = sharp.value(1, (128 * res + 85) as usize);
+        assert!((mid - 0.5).abs() < 0.005, "curvature flat {mid}");
+        // A broad smooth surface stays near mid-gray, its facets unseen.
+        let ball = bake(&device, &queue, &Primitive::Sphere.build(), &settings, res);
+        let values: Vec<f32> = (0..(res * res) as usize).filter(|&i| ball.inside[i]).map(|i| ball.value(1, i)).collect();
+        let (lo, hi) = values.iter().fold((1.0f32, 0.0f32), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+        // Radius 1: curvature 1, times the mesh's contrast of 0.25.
+        assert!(lo > 0.57 && hi < 0.68, "sphere curvature {lo}..{hi}");
+    }
+
     /// What one bake's projection found per texel: inside an island, the low
     /// poly's point, and the high-poly normal it took.
     struct Projected {
@@ -2859,6 +3141,97 @@ pub(crate) mod tests {
             writeln!(s, "f {} {} {}", t[0] + 1, t[1] + 1, t[2] + 1).unwrap();
         }
         std::fs::write(path, s).unwrap();
+    }
+
+    /// A sharp box with a bolt on its +Z face, as a high poly: the curvature
+    /// map spreads every edge over the edge width, at any resolution, rings
+    /// the bolt's foot dark and leaves flat faces neutral.
+    #[test]
+    #[ignore]
+    fn bake_high_poly_edges_have_width() {
+        let (device, queue) = gpu();
+        let low = hard_box(1);
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/bake_test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let obj = dir.join("bolt_box_high.obj");
+        // Every triangle with its own corners and normals, so the box's edges
+        // and the bolt's rim are sharp (split) and its side is smooth.
+        let mut text = String::new();
+        let mut count = 0;
+        let mut tri = |p: [Vec3; 3], n: [Vec3; 3]| {
+            use std::fmt::Write;
+            for (p, n) in p.iter().zip(&n) {
+                writeln!(text, "v {} {} {}\nvn {} {} {}", p.x, p.y, p.z, n.x, n.y, n.z).unwrap();
+            }
+            let (a, b, c) = (count + 1, count + 2, count + 3);
+            writeln!(text, "f {a}//{a} {b}//{b} {c}//{c}").unwrap();
+            count += 3;
+        };
+        for t in low.indices.chunks_exact(3) {
+            let v = [t[0], t[1], t[2]].map(|i| low.vertices[i as usize]);
+            tri(v.map(|v| Vec3::from_array(v.pos)), v.map(|v| Vec3::from_array(v.normal)));
+        }
+        let (radius, top, n) = (0.3, 1.12, 64);
+        let out = |i: u32| {
+            let a = i as f32 / n as f32 * std::f32::consts::TAU;
+            Vec3::new(a.cos(), a.sin(), 0.0)
+        };
+        let ring = |i: u32, z: f32| out(i) * radius + Vec3::Z * z;
+        for i in 0..n {
+            let j = i + 1;
+            tri([ring(i, 1.0), ring(j, 1.0), ring(j, top)], [out(i), out(j), out(j)]);
+            tri([ring(i, 1.0), ring(j, top), ring(i, top)], [out(i), out(j), out(i)]);
+            tri([Vec3::Z * top, ring(i, top), ring(j, top)], [Vec3::Z; 3]);
+        }
+        std::fs::write(&obj, text).unwrap();
+
+        // The +Z face's curvature texels: (position, value).
+        let face = |width: f32, res: u32| -> Vec<(Vec3, f32)> {
+            // Rays along the face normals: a box's averaged ones lean out, and
+            // the bolt would land wider than it is.
+            let settings = BakeSettings { high_poly: Some(obj.clone()), front: 0.2, rear: 0.2, edge_width: width, average_normals: false, ..Default::default() };
+            let gpu_mesh = GpuMesh::new(&device, &low);
+            let (maps, _, pos) = run_bake(&device, &queue, &low, &gpu_mesh, &settings, res);
+            let curv = read_texture(&device, &queue, &maps.maps[0]);
+            let pos = read_texture(&device, &queue, &pos);
+            pos.chunks_exact(16)
+                .zip(curv.chunks_exact(4))
+                .filter_map(|(p, c)| {
+                    let p = [0, 1, 2, 3].map(|k| f32::from_le_bytes([p[k * 4], p[k * 4 + 1], p[k * 4 + 2], p[k * 4 + 3]]));
+                    (p[3] > 0.75 && p[2] > 0.999).then(|| (Vec3::new(p[0], p[1], p[2]), c[MAPS[1].comp] as f32 / 255.0))
+                })
+                .collect()
+        };
+        // How far the +x edge's light reaches into the face, away from the bolt.
+        let edge_width = |f: &[(Vec3, f32)]| {
+            let lit = f.iter().filter(|(p, v)| (p.y - 0.6).abs() < 0.03 && p.x > 0.5 && *v > 0.6);
+            1.0 - lit.map(|(p, _)| p.x).fold(1.0f32, f32::min)
+        };
+        let coarse = face(4.0, 256);
+        let fine = face(4.0, 512);
+        let wide = face(8.0, 512);
+        let (a, b, c) = (edge_width(&coarse), edge_width(&fine), edge_width(&wide));
+        println!("  edge width: {a:.3} at 256, {b:.3} at 512, {c:.3} at twice the setting");
+        assert!(b > 0.03 && b < 0.09, "width {b} for radius 0.08");
+        assert!((a - b).abs() < 0.025, "width depends on the resolution: {a} {b}");
+        assert!(c > b * 1.5 && c < b * 2.5, "width follows the setting: {b} {c}");
+        for f in [&coarse, &fine] {
+            let flat = f.iter().filter(|(p, _)| (p.x.abs() < 0.8 && p.y.abs() < 0.8) && (p.truncate().length() - radius).abs() > 0.15);
+            assert!(flat.clone().count() > 100);
+            assert!(flat.clone().all(|(_, v)| (v - 0.5).abs() < 0.01), "flat faces are neutral");
+            let around = |lo: f32, hi: f32| -> (f32, f32) {
+                let in_ring = f.iter().filter(|(p, _)| (lo..hi).contains(&(p.truncate().length() - radius)));
+                let n = in_ring.clone().count() as f32;
+                (in_ring.clone().map(|(_, v)| v).sum::<f32>() / n, n)
+            };
+            let (foot, n) = around(0.005, 0.04);
+            let (rim, m) = around(-0.04, -0.005);
+            println!("  bolt: rim {rim:.3} ({m} texels), foot {foot:.3} ({n} texels)");
+            assert!(foot < 0.3 && rim > 0.7, "concave ring {foot}, convex rim {rim}");
+        }
+        // Off: lines a couple of texels wide, whatever the radius was.
+        let lines = edge_width(&face(0.0, 512));
+        assert!(lines < b * 0.7, "lines {lines} against soft edges {b}");
     }
 
     /// A sharp-edged low poly baked from a beveled high poly: with averaged
