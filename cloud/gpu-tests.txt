@@ -1,0 +1,1 @@
+bake_ curvature_ low_only seam --skip timing --skip bake_cache_round_trip --skip custom

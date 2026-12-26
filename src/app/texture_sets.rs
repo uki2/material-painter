@@ -364,6 +364,12 @@ impl PainterApp {
         self.raytracer.converged(&self.rt)
     }
 
+    /// The 3D view shows a path-traced picture (offscreen tests).
+    #[cfg(test)]
+    pub(crate) fn test_ray_trace_shown(&self) -> bool {
+        self.raytracer.picture().is_some()
+    }
+
     /// Loads `mesh` as the paintable mesh (offscreen tests).
     pub(crate) fn test_load_mesh(&mut self, mesh: crate::mesh::Mesh, ctx: &egui::Context) {
         self.load_mesh(mesh, ctx);

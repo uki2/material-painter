@@ -103,7 +103,7 @@ impl PainterApp {
         self.stencil.source = ImageSource::Auto;
         self.stencil.image = Some(self.upload_stencil(name, file, ctx));
         self.stencil.on = true;
-        self.status = "Stencil loaded. Hold S over the view: drag to move, right-drag to scale and turn.".into();
+        self.status = format!("Stencil loaded. {}", super::controls::hints(self.prefs.controls).stencil);
     }
 
     fn upload_stencil(&self, name: String, file: image::RgbaImage, ctx: &egui::Context) -> StencilImage {
@@ -129,15 +129,39 @@ impl PainterApp {
         })
     }
 
-    /// Placing the stencil while S is held over a view; true while it takes the input
-    /// (the brush doesn't paint then).
+    /// A stencil is over the views.
+    pub(super) fn stencil_active(&self) -> bool {
+        self.stencil.active().is_some()
+    }
+
+    /// Placing the stencil while S is held over a view, or (Blender controls) with the right
+    /// button; true while it takes the input (the brush doesn't paint then).
     pub(super) fn stencil_input(&mut self, ui: &egui::Ui, rect: Rect, resp: &egui::Response) -> bool {
         if self.stencil.active().is_none() || !resp.hovered() || ui.ctx().egui_wants_keyboard_input() {
             return false;
         }
-        let (held, delta) = ui.input(|i| (i.key_down(egui::Key::S), i.pointer.delta()));
-        if !held {
+        let (held, delta, mods, at) = ui.input(|i| (i.key_down(egui::Key::S), i.pointer.delta(), i.modifiers, i.pointer.latest_pos()));
+        let right = super::controls::stencil_drag(self.prefs.controls, mods).filter(|_| resp.dragged_by(egui::PointerButton::Secondary));
+        if !held && right.is_none() {
             return false;
+        }
+        if !held {
+            let center = rect.min + vec2(self.stencil.center.x * rect.width(), self.stencil.center.y * rect.height());
+            if let (Some(drag), Some(at)) = (right, at) {
+                let (from, to) = (at - delta - center, at - center);
+                match drag {
+                    super::controls::StencilDrag::Move => self.stencil.center += Vec2::new(delta.x / rect.width(), delta.y / rect.height()),
+                    super::controls::StencilDrag::Scale => {
+                        self.stencil.scale = (self.stencil.scale * (to.length() / from.length().max(1.0))).clamp(0.02, 20.0);
+                    }
+                    super::controls::StencilDrag::Rotate => {
+                        let turn = (to.angle() - from.angle()).to_degrees();
+                        self.stencil.angle = (self.stencil.angle + turn + 180.0).rem_euclid(360.0) - 180.0;
+                    }
+                }
+            }
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Move);
+            return true;
         }
         let size = Vec2::new(rect.width(), rect.height()).max(Vec2::ONE);
         if resp.dragged_by(egui::PointerButton::Primary) {
@@ -225,7 +249,7 @@ impl PainterApp {
                 self.stencil.scale = 0.6;
             }
         });
-        ui.label(egui::RichText::new("Hold S over the view: drag to move, right-drag to scale and turn.").small().color(theme::TEXT_DIM));
+        ui.label(egui::RichText::new(super::controls::hints(self.prefs.controls).stencil).small().color(theme::TEXT_DIM));
     }
 }
 

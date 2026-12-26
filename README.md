@@ -70,7 +70,8 @@ maps, build materials in a node graph and write your own node shaders.
   live preview and compiler errors pointing at your lines.
 - **Export**: presets for Unreal, Unity (URP, HDRP, Built-in), Godot, glTF,
   Roblox and Blender, or your own channel packing; PNG, TIFF, TGA, JPEG and
-  EXR at 8, 16 or 32 bits.
+  EXR at 8, 16 or 32 bits. Or one GLB file with the model and its textures
+  in it (File > Export GLB model).
 - **Preview shaders**: build the 3D view's look as a node graph (toon,
   clay, unlit, rim light, or your own) and texture with it; shading nodes
   read the painted channels, baked maps and lighting, and custom ones are
@@ -164,6 +165,10 @@ Third-party code is listed with its licenses in
 [THIRD_PARTY_NOTICES.html](THIRD_PARTY_NOTICES.html). The bundled HDRIs and
 PBR textures are from [Poly Haven](https://polyhaven.com) (CC0), and the
 icons are [Phosphor](https://phosphoricons.com) (MIT).
+
+The ray traced preview is denoised with
+[Intel Open Image Denoise](https://www.openimagedenoise.org/) (Apache-2.0)
+when its libraries are in an `oidn` folder beside the program.
 
 Reading Substance 3D Painter projects is adapted from
 [SubCraft](https://github.com/Aalzard/subcraft) by Aalzard and the SubCraft
